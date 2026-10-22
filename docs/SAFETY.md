@@ -34,7 +34,11 @@ An SDB close or network timeout after dispatch is not proof that a command faile
 
 Baseline rollback validates every application row, blocker, and mask before its first baseline mutation. Drift stops rollback without making those baseline changes. The Home rollback verifies the exact managed script and stock native-image backup before removing mounts or restoring the native image.
 
-The current-boot root service remains available after rollback so recovery can be inspected. A full uninstall command will be added only after the clean second-device and reboot test.
+The current-boot root service remains available after rollback so recovery can be inspected.
+
+Full uninstall is a separate transaction and is accepted only from the `rolled_back_current_boot` state. It proves the strict recorded baseline, fully stock Home state, absent bootstrap staging, and exact root artifact tree before writing `uninstall_dispatching` to the local journal. The exact arm marker advances it to `uninstall_armed`. A delayed one-shot finalizer then stops the root service, removes its runtime unit and files, confirms that its listener is gone, and leaves a token-bound SDB receipt. Only a matching success receipt advances the local journal to `uninstalled_verified`.
+
+If receipt retrieval is interrupted, rerunning the same uninstall command first looks for the original receipt. If the finalizer did not run and authenticated root is still available, it resumes with the same recorded token. If root was detached before a power loss, the uninstall-specific recovery path uses the pinned SDB bootstrap, verifies the token tombstone, and resumes. A validated failure receipt advances to `uninstall_failed_recoverable`; the next run hash-checks and removes that attempt's exact receipt and helper files, then reuses the same token so any partial tombstone is reconciled before completion. `recover-root`, status, and rollback are unavailable during this sequence and after verified uninstall. Local keys, journals, and attempt receipts are retained rather than silently erased.
 
 ## Recovery
 
@@ -50,4 +54,4 @@ If Home setup stops after creating `/opt/frame-managed-home-2025`, do not delete
 
 ## Evidence boundary
 
-The underlying stages worked on one owned TV. This combined installer is locally tested and remains experimental until a second compatible television completes install, changed-boot verification, guarded rollback, interruption recovery, and uninstall. It does not claim compatibility with any other model or firmware.
+The underlying stages worked on one owned TV. This combined installer and its full-uninstall transaction are locally tested and remain experimental until a second compatible television completes install, changed-boot verification, guarded rollback, interruption recovery, and uninstall. Offline tests cannot prove the target firmware's final systemd state strings or SDB receipt visibility after teardown. It does not claim compatibility with any other model or firmware.

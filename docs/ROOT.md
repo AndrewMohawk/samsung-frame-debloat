@@ -18,6 +18,14 @@ The packaged `ArchiveRoot.dll` is locally authored and checksum pinned. Its runt
 
 Each owner gets a new RSA server key and client key. Private files are created under a mode-0700 state directory with mode 0600. The client key is never uploaded. The TV receives its server key, server certificate, and the public client certificate. OpenSSL accepts one certificate-authenticated connection, then systemd starts a fresh listener.
 
+## Root teardown
+
+Root removal is allowed only after guarded rollback has restored the immutable baseline. The uninstaller requires an exact, hash-checked root directory with no foreign entries and an active runtime unit whose file, restart policy, and process ID match the transaction. It arms a randomly named timer and one-shot service under `/run`, returns from the TLS request, then lets that separate process remove the listener and its TV-side keys.
+
+The finalizer removes the restart sentinel before stopping the service. It verifies the inactive state and zero process ID, removes the runtime unit, confirms TCP 26446 is no longer listening, atomically detaches the root directory, and deletes only its exact checked files. It removes its temporary unit and script before writing a nonce-bound JSON receipt for SDB retrieval. If power is lost after detachment, the next uninstall run can use the same pinned SDB bootstrap to recreate authenticated root, verify and clear the token-specific tombstone, and finish the original transaction.
+
+Mutating commands take a per-TV local transaction lock. `recover-root`, rollback, and status are rejected while uninstall is active and after its success receipt has been verified. Local credentials, journals, and all attempt receipts remain private evidence after TV-side root is removed.
+
 ## Persistence boundary
 
 The first installer release intentionally stops at current-boot root. The research TV's persistence design used an owner-user systemd unit, TV-local SDB, a fixed signed archive, recovery markers, and exact SMACK labels. Earlier revisions passed physical power cycles. The final label correction has only a same-boot replay, so the generalized installer does not claim or enable reboot persistence yet.

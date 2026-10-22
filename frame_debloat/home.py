@@ -325,6 +325,10 @@ def inspect_home(transport: TlsRootTransport) -> str:
     expected_rollback = _sha(home_rollback_script().encode("utf-8"))
     command = f"""set -eu
 if test ! -e {PERSISTENT}; then
+  for target in {shlex.quote(HOME_DLL)} {shlex.quote(TERRA_DLL)}; do
+    ! awk -v p="$target" '$2==p{{found=1}} END{{exit found ? 0 : 1}}' /proc/mounts
+  done
+  test ! -e {RUNTIME}
   test \"$(sha256sum {TERRA_NATIVE} | cut -d' ' -f1)\" = {STOCK_HASHES['CompTerra.ni.dll']}
   test \"$(sha256sum {HOME_DLL} | cut -d' ' -f1)\" = {STOCK_HASHES['CompHome.dll']}
   test \"$(sha256sum {TERRA_DLL} | cut -d' ' -f1)\" = {STOCK_HASHES['CompTerra.dll']}

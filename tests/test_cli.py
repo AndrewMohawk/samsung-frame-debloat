@@ -132,6 +132,12 @@ class ManifestTests(unittest.TestCase):
             cli.status_command(self.manifest),
             cli.exact_status_command(self.manifest),
             cli.baseline_command(self.manifest),
+            cli.strict_baseline_postcondition_command(self.manifest, valid_baseline(self.manifest)),
+            cli.bootstrap_stage_absent_command(valid_state(self.manifest, {
+                "model": self.manifest["target"]["model"],
+                "firmware": self.manifest["target"]["firmware"],
+                "operating_system": self.manifest["target"]["operating_system"],
+            })),
         ])
         for command in commands:
             checked = subprocess.run(
@@ -154,6 +160,17 @@ class CliTests(unittest.TestCase):
         self.assertEqual(result, 0)
         identity.assert_not_called()
         bootstrap.assert_not_called()
+        self.assertIn("DRY RUN", output.getvalue())
+
+    def test_uninstall_is_offline_dry_run_by_default(self):
+        output = io.StringIO()
+        with mock.patch.object(cli, "fetch_identity") as identity, mock.patch.object(
+            cli, "wait_uninstall_receipt"
+        ) as receipt, contextlib.redirect_stdout(output):
+            result = cli.main(["uninstall", "--tv", "192.168.1.50"])
+        self.assertEqual(result, 0)
+        identity.assert_not_called()
+        receipt.assert_not_called()
         self.assertIn("DRY RUN", output.getvalue())
 
     def test_compatibility_mismatch_is_rejected(self):
@@ -342,7 +359,7 @@ class CliTests(unittest.TestCase):
             state_path = directory / "install-state.json"
             state_path.write_text(json.dumps(valid_state(manifest, identity, "home_overlay_applied")) + "\n")
             with mock.patch.object(cli, "fetch_identity", return_value=identity), mock.patch.object(
-                cli, "local_tls_transport", return_value=(FakeTransport(), directory)
+                cli, "local_tls_transport", return_value=(FakeTransport(), directory.resolve())
             ), mock.patch.object(
                 cli, "expected_recovery_asset_hashes", return_value=valid_state(manifest, identity)["asset_hashes"]
             ), mock.patch.object(cli, "inspect_home", side_effect=lambda *_: events.append("inspect") or "active"), mock.patch.object(
@@ -352,6 +369,229 @@ class CliTests(unittest.TestCase):
             state = json.loads(state_path.read_text())
         self.assertEqual(events[:3], ["preflight", "inspect", "home"])
         self.assertEqual(state["phase"], "rolled_back_current_boot")
+
+    def test_full_uninstall_requires_completed_rollback_before_network(self):
+        manifest = cli.load_manifest()
+        identity = {
+            "model": manifest["target"]["model"],
+            "firmware": manifest["target"]["firmware"],
+            "operating_system": manifest["target"]["operating_system"],
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            state_root = Path(temporary) / "state"
+            directory = state_root / "192.168.1.50"
+            directory.mkdir(parents=True)
+            (directory / "baseline.json").write_text(json.dumps(valid_baseline(manifest)))
+            state = valid_state(manifest, identity, "debloat_verified_current_boot")
+            (directory / "install-state.json").write_text(json.dumps(state))
+            with mock.patch.object(cli, "expected_recovery_asset_hashes", return_value=state["asset_hashes"]), mock.patch.object(
+                cli, "fetch_identity"
+            ) as fetch:
+                with self.assertRaisesRegex(cli.DebloatError, "completed guarded rollback"):
+                    cli.execute_full_uninstall("192.168.1.50", state_root, manifest)
+            fetch.assert_not_called()
+
+    def test_full_uninstall_verifies_receipt_and_retains_local_evidence(self):
+        manifest = cli.load_manifest()
+        identity = {
+            "model": manifest["target"]["model"],
+            "firmware": manifest["target"]["firmware"],
+            "operating_system": manifest["target"]["operating_system"],
+        }
+
+        class FakeTransport:
+            def run(self, command):
+                if "root preflight ok" in command:
+                    return "root preflight ok: armv7l / System::Privileged\n"
+                if "strict rollback postconditions verified" in command:
+                    return "strict rollback postconditions verified\n"
+                if "bootstrap staging absent" in command:
+                    return "bootstrap staging absent\n"
+                return ""
+
+        with tempfile.TemporaryDirectory() as temporary:
+            state_root = Path(temporary) / "state"
+            directory = state_root / "192.168.1.50"
+            directory.mkdir(parents=True)
+            (directory / "baseline.json").write_text(json.dumps(valid_baseline(manifest)))
+            state = valid_state(manifest, identity, "rolled_back_current_boot")
+            state["home_overlay"] = False
+            state_path = directory / "install-state.json"
+            state_path.write_text(json.dumps(state))
+            receipt = {
+                "schema": 1,
+                "token": "uninstall-0123456789abcdef",
+                "status": "success",
+                "phase": "complete",
+                "boot_id": "11111111-1111-1111-1111-111111111111",
+                "asset_digest": cli._uninstall_asset_digest(state),
+                "root_directory": "absent",
+                "root_unit_load_state": "not-found",
+                "root_unit_active_state": "inactive",
+                "root_unit_main_pid": "0",
+            }
+            with mock.patch.object(cli, "expected_recovery_asset_hashes", return_value=state["asset_hashes"]), mock.patch.object(
+                cli, "fetch_identity", return_value=identity
+            ), mock.patch.object(
+                cli, "local_tls_transport", return_value=(FakeTransport(), directory.resolve())
+            ), mock.patch.object(
+                cli, "cleanup_home_stage"
+            ), mock.patch.object(
+                cli, "inspect_home", return_value="absent"
+            ), mock.patch.object(
+                cli.secrets, "token_hex", return_value="0123456789abcdef"
+            ), mock.patch.object(
+                cli, "arm_root_uninstall"
+            ) as arm, mock.patch.object(
+                cli, "wait_uninstall_receipt", return_value=receipt
+            ), contextlib.redirect_stdout(io.StringIO()):
+                cli.execute_full_uninstall("192.168.1.50", state_root, manifest)
+            final = json.loads(state_path.read_text())
+            saved_receipt = json.loads((directory / "uninstall-receipt.json").read_text())
+        self.assertEqual(final["phase"], "uninstalled_verified")
+        self.assertEqual(saved_receipt, receipt)
+        arm.assert_called_once()
+
+    def test_failed_uninstall_receipt_keeps_dispatched_journal(self):
+        manifest = cli.load_manifest()
+        identity = {
+            "model": manifest["target"]["model"],
+            "firmware": manifest["target"]["firmware"],
+            "operating_system": manifest["target"]["operating_system"],
+        }
+        state = valid_state(manifest, identity, "rolled_back_current_boot")
+        token = "uninstall-0123456789abcdef"
+        with tempfile.TemporaryDirectory() as temporary:
+            state_root = Path(temporary) / "state"
+            directory = state_root / "192.168.1.50"
+            directory.mkdir(parents=True)
+            (directory / "baseline.json").write_text(json.dumps(valid_baseline(manifest)))
+            state_path = directory / "install-state.json"
+            state_path.write_text(json.dumps(state))
+            bad_receipt = {
+                "schema": 1,
+                "token": token,
+                "status": "failure",
+                "phase": "stop-root",
+                "boot_id": "11111111-1111-1111-1111-111111111111",
+                "asset_digest": cli._uninstall_asset_digest(state),
+                "root_directory": "unknown",
+                "root_unit_load_state": "unknown",
+                "root_unit_active_state": "unknown",
+                "root_unit_main_pid": "unknown",
+            }
+            fake = mock.Mock()
+            fake.run.side_effect = [
+                "root preflight ok: armv7l / System::Privileged\n",
+                "strict rollback postconditions verified\n",
+                "bootstrap staging absent\n",
+            ]
+            with mock.patch.object(cli, "expected_recovery_asset_hashes", return_value=state["asset_hashes"]), mock.patch.object(
+                cli, "fetch_identity", return_value=identity
+            ), mock.patch.object(cli, "local_tls_transport", return_value=(fake, directory.resolve())), mock.patch.object(
+                cli, "cleanup_home_stage"
+            ), mock.patch.object(cli, "inspect_home", return_value="absent"), mock.patch.object(
+                cli.secrets, "token_hex", return_value="0123456789abcdef"
+            ), mock.patch.object(cli, "arm_root_uninstall"), mock.patch.object(
+                cli, "wait_uninstall_receipt", return_value=bad_receipt
+            ):
+                with self.assertRaisesRegex(cli.DebloatError, "failed safely"):
+                    cli.execute_full_uninstall("192.168.1.50", state_root, manifest)
+            final = json.loads(state_path.read_text())
+        self.assertEqual(final["phase"], "uninstall_failed_recoverable")
+        self.assertEqual(final["uninstall_token"], token)
+
+    def test_failed_uninstall_retry_reuses_token_and_reaches_verified(self):
+        manifest = cli.load_manifest()
+        identity = {
+            "model": manifest["target"]["model"],
+            "firmware": manifest["target"]["firmware"],
+            "operating_system": manifest["target"]["operating_system"],
+        }
+        token = "uninstall-0123456789abcdef"
+        state = valid_state(manifest, identity, "uninstall_armed")
+        state["home_overlay"] = False
+        state["uninstall_token"] = token
+        failure = {
+            "schema": 1,
+            "token": token,
+            "status": "failure",
+            "phase": "delete-root",
+            "boot_id": "11111111-1111-1111-1111-111111111111",
+            "asset_digest": cli._uninstall_asset_digest(state),
+            "root_directory": "unknown",
+            "root_unit_load_state": "unknown",
+            "root_unit_active_state": "unknown",
+            "root_unit_main_pid": "unknown",
+        }
+        success = dict(failure)
+        success.update({
+            "status": "success",
+            "phase": "complete",
+            "root_directory": "absent",
+            "root_unit_load_state": "not-found",
+            "root_unit_active_state": "inactive",
+            "root_unit_main_pid": "0",
+        })
+
+        class FakeTransport:
+            def run(self, command):
+                if "root preflight ok" in command:
+                    return "root preflight ok: armv7l / System::Privileged\n"
+                if "failed uninstall attempt cleaned" in command:
+                    return "failed uninstall attempt cleaned\n"
+                if "strict rollback postconditions verified" in command:
+                    return "strict rollback postconditions verified\n"
+                if "bootstrap staging absent" in command:
+                    return "bootstrap staging absent\n"
+                return ""
+
+        with tempfile.TemporaryDirectory() as temporary:
+            state_root = Path(temporary) / "state"
+            directory = state_root / "192.168.1.50"
+            directory.mkdir(parents=True)
+            (directory / "baseline.json").write_text(json.dumps(valid_baseline(manifest)))
+            state_path = directory / "install-state.json"
+            state_path.write_text(json.dumps(state))
+            cli._record_failed_uninstall(failure, token, state, state_path, directory)
+            with mock.patch.object(cli, "expected_recovery_asset_hashes", return_value=state["asset_hashes"]), mock.patch.object(
+                cli, "fetch_identity", return_value=identity
+            ), mock.patch.object(cli, "local_tls_transport", return_value=(FakeTransport(), directory.resolve())), mock.patch.object(
+                cli, "cleanup_home_stage"
+            ), mock.patch.object(cli, "inspect_home", return_value="absent"), mock.patch.object(
+                cli, "arm_root_uninstall"
+            ) as arm, mock.patch.object(cli, "wait_uninstall_receipt", return_value=success), contextlib.redirect_stdout(io.StringIO()):
+                cli.execute_full_uninstall("192.168.1.50", state_root, manifest)
+            final = json.loads(state_path.read_text())
+        self.assertEqual(final["phase"], "uninstalled_verified")
+        self.assertEqual(arm.call_args.args[3], token)
+
+    def test_terminal_uninstall_corrupt_receipt_fails_without_network(self):
+        manifest = cli.load_manifest()
+        identity = {
+            "model": manifest["target"]["model"],
+            "firmware": manifest["target"]["firmware"],
+            "operating_system": manifest["target"]["operating_system"],
+        }
+        state = valid_state(manifest, identity, "uninstalled_verified")
+        state.update({
+            "uninstall_token": "uninstall-0123456789abcdef",
+            "uninstall_receipt_sha256": "0" * 64,
+            "uninstall_verified_at": 1,
+        })
+        with tempfile.TemporaryDirectory() as temporary:
+            state_root = Path(temporary) / "state"
+            directory = state_root / "192.168.1.50"
+            directory.mkdir(parents=True)
+            (directory / "baseline.json").write_text(json.dumps(valid_baseline(manifest)))
+            (directory / "install-state.json").write_text(json.dumps(state))
+            (directory / "uninstall-receipt.json").write_text("{}\n")
+            with mock.patch.object(cli, "expected_recovery_asset_hashes", return_value=state["asset_hashes"]), mock.patch.object(
+                cli, "fetch_identity"
+            ) as fetch:
+                with self.assertRaisesRegex(cli.DebloatError, "hash"):
+                    cli.execute_full_uninstall("192.168.1.50", state_root, manifest)
+            fetch.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ import io
 import ipaddress
 import json
 import os
+import re
 import secrets
 import shlex
 import socket
@@ -29,6 +30,15 @@ STAGING = "/home/owner/share/tmp/sdk_tools"
 ROOT_DIR = "/opt/frame-debloat-root"
 ROOT_UNIT = "frame-debloat-root.service"
 PORT = 26446
+ROOT_FILES = (
+    "client.crt",
+    "enabled",
+    "frame-debloat-root.service",
+    "frame-root-shell.sh",
+    "server.crt",
+    "server.key",
+)
+HASHED_ROOT_FILES = frozenset(ROOT_FILES) - {"enabled"}
 EXPECTED_ASSET_HASHES = {
     "ArchiveRoot.dll": "7a86d3fa7d87d96a546b8089c6737ae7a3d371c26bec408cb6ea6dbbb640c078",
     "ArchiveRoot.runtimeconfig.json": "1c8ca1264f44c242a3b903efab9b75f578e051a7c71f67c8d1449bd26afd1361",
@@ -36,6 +46,10 @@ EXPECTED_ASSET_HASHES = {
 
 
 class BootstrapError(RuntimeError):
+    pass
+
+
+class ReceiptIntegrityError(BootstrapError):
     pass
 
 
@@ -267,6 +281,358 @@ chsmack -a System::Privileged /run/systemd/system/{ROOT_UNIT}
 systemctl daemon-reload
 systemctl start {ROOT_UNIT}
 """
+
+
+def root_artifact_preflight_command(file_hashes: dict[str, str]) -> str:
+    """Reject any drift or foreign entry before root teardown."""
+    if set(file_hashes) & HASHED_ROOT_FILES != HASHED_ROOT_FILES or any(
+        re.fullmatch(r"[0-9a-f]{64}", file_hashes[name]) is None for name in HASHED_ROOT_FILES
+    ):
+        raise BootstrapError("root teardown requires every exact root artifact hash")
+    expected = "\n".join(ROOT_FILES)
+    checks = "\n".join(
+        f"test \"$(sha256sum {shlex.quote(ROOT_DIR + '/' + name)} | cut -d' ' -f1)\" = {shlex.quote(digest)}"
+        for name, digest in file_hashes.items()
+        if name in ROOT_FILES
+    )
+    unit_hash = file_hashes["frame-debloat-root.service"]
+    return f"""set -eu
+test -d {ROOT_DIR} && test ! -L {ROOT_DIR}
+test "$(stat -c '%u:%g:%a' {ROOT_DIR})" = 0:0:700
+test "$(ls -1A {ROOT_DIR} | LC_ALL=C sort)" = "$(printf '%s\\n' {shlex.quote(expected)} | LC_ALL=C sort)"
+{checks}
+test -f {ROOT_DIR}/frame-root-shell.sh && test ! -L {ROOT_DIR}/frame-root-shell.sh
+test "$(stat -c '%u:%g:%a' {ROOT_DIR}/frame-root-shell.sh)" = '0:0:700'
+test -f {ROOT_DIR}/frame-debloat-root.service && test ! -L {ROOT_DIR}/frame-debloat-root.service
+test "$(stat -c '%u:%g:%a' {ROOT_DIR}/frame-debloat-root.service)" = '0:0:600'
+test -f {ROOT_DIR}/server.key && test ! -L {ROOT_DIR}/server.key
+test "$(stat -c '%u:%g:%a' {ROOT_DIR}/server.key)" = '0:0:600'
+test -f {ROOT_DIR}/server.crt && test ! -L {ROOT_DIR}/server.crt
+test "$(stat -c '%u:%g:%a' {ROOT_DIR}/server.crt)" = '0:0:644'
+test -f {ROOT_DIR}/client.crt && test ! -L {ROOT_DIR}/client.crt
+test "$(stat -c '%u:%g:%a' {ROOT_DIR}/client.crt)" = '0:0:644'
+test -f {ROOT_DIR}/enabled && test ! -L {ROOT_DIR}/enabled
+test "$(stat -c '%u:%g:%a:%s' {ROOT_DIR}/enabled)" = '0:0:600:0'
+test -f /run/systemd/system/{ROOT_UNIT} && test ! -L /run/systemd/system/{ROOT_UNIT}
+test "$(sha256sum /run/systemd/system/{ROOT_UNIT} | cut -d' ' -f1)" = {unit_hash}
+test "$(systemctl show {ROOT_UNIT} -p FragmentPath --value)" = /run/systemd/system/{ROOT_UNIT}
+test "$(systemctl show {ROOT_UNIT} -p ActiveState --value)" = active
+test "$(systemctl show {ROOT_UNIT} -p Restart --value)" = always
+test "$(systemctl show {ROOT_UNIT} -p MainPID --value)" -gt 0
+printf 'root artifact preflight verified\\n'
+"""
+
+
+def _uninstall_names(token: str) -> dict[str, str]:
+    if not isinstance(token, str) or not token.startswith("uninstall-") or len(token) != 26:
+        raise BootstrapError("invalid uninstall token")
+    suffix = token.removeprefix("uninstall-")
+    if any(ch not in "0123456789abcdef" for ch in suffix):
+        raise BootstrapError("invalid uninstall token")
+    base = f"frame-debloat-{token}"
+    return {
+        "script": f"/run/{base}.sh",
+        "service": f"{base}.service",
+        "timer": f"{base}.timer",
+        "receipt": f"{STAGING}/{base}.receipt.json",
+        "receipt_temp": f"/opt/.{base}.receipt.json",
+        "tombstone": f"/opt/.frame-debloat-root.{token}",
+    }
+
+
+def uninstall_finalizer_script(token: str, file_hashes: dict[str, str]) -> bytes:
+    names = _uninstall_names(token)
+    preflight = root_artifact_preflight_command(file_hashes)
+    asset_digest = hashlib.sha256(
+        json.dumps(file_hashes, sort_keys=True, separators=(",", ":")).encode("ascii")
+    ).hexdigest()
+    receipt = shlex.quote(names["receipt"])
+    receipt_temp = shlex.quote(names["receipt_temp"])
+    tombstone = shlex.quote(names["tombstone"])
+    script = shlex.quote(names["script"])
+    service_path = shlex.quote("/run/systemd/system/" + names["service"])
+    timer_path = shlex.quote("/run/systemd/system/" + names["timer"])
+    stale_checks = "\n".join(
+        f"if test -e \"$tomb/{name}\" || test -L \"$tomb/{name}\"; then "
+        f"test -f \"$tomb/{name}\" && test ! -L \"$tomb/{name}\"; "
+        f"test \"$(sha256sum \"$tomb/{name}\" | cut -d' ' -f1)\" = {shlex.quote(file_hashes[name])}; fi"
+        for name in ROOT_FILES
+        if name != "enabled"
+    )
+    return f"""#!/bin/sh
+set -eu
+token={shlex.quote(token)}
+receipt={receipt}
+receipt_tmp={receipt_temp}
+tomb={tombstone}
+phase=preflight
+deletion_started=0
+write_receipt() {{
+  status=$1
+  tmp="$receipt_tmp"
+  boot_id=$(cat /proc/sys/kernel/random/boot_id)
+  test ! -e "$receipt" && test ! -L "$receipt"
+  test ! -e "$tmp" && test ! -L "$tmp"
+  set -C
+  umask 077
+  printf '{{"schema":1,"token":"%s","status":"%s","phase":"%s","boot_id":"%s","asset_digest":"{asset_digest}","root_directory":"%s","root_unit_load_state":"%s","root_unit_active_state":"%s","root_unit_main_pid":"%s"}}\\n' \
+    "$token" "$status" "$phase" "$boot_id" "$5" "$6" "$7" "$8" > "$tmp"
+  set +C
+  chmod 644 "$tmp"
+  chsmack -a _ "$tmp"
+  ln "$tmp" "$receipt"
+  rm -- "$tmp"
+}}
+recover() {{
+  rc=$1
+  trap - EXIT HUP INT TERM
+  if test "$rc" -ne 0; then
+    if test "$deletion_started" = 0; then
+      if test -d "$tomb" && test ! -e {ROOT_DIR}; then mv "$tomb" {ROOT_DIR} || true; fi
+      if test -d {ROOT_DIR}; then
+        if test ! -e {ROOT_DIR}/enabled; then
+          umask 077
+          : > {ROOT_DIR}/enabled
+          chown 0:0 {ROOT_DIR}/enabled
+          chmod 600 {ROOT_DIR}/enabled
+          chsmack -a System::Privileged {ROOT_DIR}/enabled 2>/dev/null || true
+        fi
+        cp {ROOT_DIR}/frame-debloat-root.service /run/systemd/system/{ROOT_UNIT} || true
+        chmod 600 /run/systemd/system/{ROOT_UNIT} 2>/dev/null || true
+        chsmack -a System::Privileged /run/systemd/system/{ROOT_UNIT} 2>/dev/null || true
+        systemctl daemon-reload || true
+        systemctl start {ROOT_UNIT} || true
+      fi
+    fi
+    write_receipt failure x x x unknown unknown unknown unknown || true
+  fi
+  exit "$rc"
+}}
+trap 'recover $?' EXIT
+trap 'recover 129' HUP
+trap 'recover 130' INT
+trap 'recover 143' TERM
+{preflight}
+test "$(stat -c '%d' /opt)" = "$(stat -c '%d' {STAGING})"
+if test -e "$tomb" || test -L "$tomb"; then
+  test -d "$tomb" && test ! -L "$tomb"
+  for entry in "$tomb"/* "$tomb"/.[!.]* "$tomb"/..?*; do
+    test ! -e "$entry" && test ! -L "$entry" && continue
+    case "${{entry##*/}}" in client.crt|frame-debloat-root.service|frame-root-shell.sh|server.crt|server.key) ;; *) exit 78;; esac
+  done
+  {stale_checks}
+  rm -f -- "$tomb/client.crt" "$tomb/frame-debloat-root.service" "$tomb/frame-root-shell.sh" "$tomb/server.crt" "$tomb/server.key"
+  rmdir "$tomb"
+fi
+phase=stop-root
+rm -- {ROOT_DIR}/enabled
+systemctl stop {ROOT_UNIT}
+i=0
+while test "$i" -lt 50; do
+  active=$(systemctl show {ROOT_UNIT} -p ActiveState --value 2>/dev/null || true)
+  pid=$(systemctl show {ROOT_UNIT} -p MainPID --value 2>/dev/null || printf 0)
+  test "$active" = inactive && test "${{pid:-0}}" = 0 && break
+  i=$((i + 1)); sleep 0.1
+done
+test "$(systemctl show {ROOT_UNIT} -p ActiveState --value)" = inactive
+test "$(systemctl show {ROOT_UNIT} -p MainPID --value)" = 0
+phase=remove-unit
+rm -- /run/systemd/system/{ROOT_UNIT}
+systemctl daemon-reload
+load=$(systemctl show {ROOT_UNIT} -p LoadState --value 2>/dev/null || true)
+active=$(systemctl show {ROOT_UNIT} -p ActiveState --value 2>/dev/null || true)
+pid=$(systemctl show {ROOT_UNIT} -p MainPID --value 2>/dev/null || printf 0)
+test "$load" = not-found
+test "$active" = inactive
+test "${{pid:-0}}" = 0
+for table in /proc/net/tcp /proc/net/tcp6; do
+  test ! -r "$table" || ! awk '$2 ~ /:674E$/ && $4 == "0A" {{found=1}} END {{exit found ? 0 : 1}}' "$table"
+done
+phase=detach-root
+mv {ROOT_DIR} "$tomb"
+test ! -e {ROOT_DIR}
+test "$(ls -1A "$tomb" | LC_ALL=C sort)" = "$(printf '%s\\n' client.crt frame-debloat-root.service frame-root-shell.sh server.crt server.key | LC_ALL=C sort)"
+phase=delete-root
+deletion_started=1
+rm -- "$tomb/client.crt" "$tomb/frame-debloat-root.service" "$tomb/frame-root-shell.sh" "$tomb/server.crt" "$tomb/server.key"
+rmdir "$tomb"
+phase=complete
+systemctl stop {shlex.quote(names['timer'])} 2>/dev/null || true
+rm -f -- {timer_path} {service_path} {script}
+systemctl daemon-reload
+test ! -e {timer_path} && test ! -L {timer_path}
+test ! -e {service_path} && test ! -L {service_path}
+test ! -e {script} && test ! -L {script}
+write_receipt success x x x absent not-found inactive 0
+trap - EXIT HUP INT TERM
+exit 0
+""".encode("ascii")
+
+
+def uninstall_finalizer_units(token: str) -> tuple[bytes, bytes]:
+    names = _uninstall_names(token)
+    service = f"""[Unit]
+Description=Samsung Frame debloat root uninstall finalizer
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+SmackProcessLabel=System::Privileged
+ExecStart={names['script']}
+TimeoutStartSec=45
+""".encode("ascii")
+    timer = f"""[Unit]
+Description=Delay Samsung Frame root uninstall until TLS exits
+
+[Timer]
+OnActiveSec=5s
+AccuracySec=1s
+Unit={names['service']}
+
+[Install]
+WantedBy=timers.target
+""".encode("ascii")
+    return service, timer
+
+
+def arm_root_uninstall(
+    transport: TlsRootTransport,
+    tv_address: str,
+    directory: Path,
+    token: str,
+) -> dict[str, str]:
+    file_hashes = expected_recovery_asset_hashes(tv_address, directory)
+    names = _uninstall_names(token)
+    service, timer = uninstall_finalizer_units(token)
+    payloads = {
+        names["script"]: uninstall_finalizer_script(token, file_hashes),
+        "/run/systemd/system/" + names["service"]: service,
+        "/run/systemd/system/" + names["timer"]: timer,
+    }
+    lines = [root_artifact_preflight_command(file_hashes)]
+    receipt = shlex.quote(names["receipt"])
+    receipt_temp = shlex.quote(names["receipt_temp"])
+    lines.extend(
+        [
+            f"test \"$(stat -c '%d' /opt)\" = \"$(stat -c '%d' {STAGING})\"",
+            f"test ! -e {receipt} && test ! -L {receipt}",
+            f"if test -e {receipt_temp} || test -L {receipt_temp}; then",
+            f"  test -f {receipt_temp} && test ! -L {receipt_temp}",
+            f"  test \"$(stat -c '%u:%g' {receipt_temp})\" = 0:0",
+            f"  rm -- {receipt_temp}",
+            "fi",
+        ]
+    )
+    for path, data in payloads.items():
+        quoted = shlex.quote(path)
+        encoded = base64.b64encode(data).decode("ascii")
+        digest = _sha(data)
+        lines.extend(
+            [
+                f"if test -e {quoted}.tmp || test -L {quoted}.tmp; then",
+                f"  test -f {quoted}.tmp && test ! -L {quoted}.tmp",
+                f"  test \"$(stat -c '%u:%g' {quoted}.tmp)\" = 0:0",
+                f"  rm -- {quoted}.tmp",
+                "fi",
+                f"if test -e {quoted}; then",
+                f"  test ! -L {quoted}",
+                f"  test \"$(sha256sum {quoted} | cut -d' ' -f1)\" = {digest}",
+                "else",
+                f"  (set -C; umask 077; printf '%s' {shlex.quote(encoded)} | base64 -d > {quoted}.tmp)",
+                f"  test \"$(sha256sum {quoted}.tmp | cut -d' ' -f1)\" = {digest}",
+                f"  chmod {'700' if path.endswith('.sh') else '600'} {quoted}.tmp",
+                f"  chown 0:0 {quoted}.tmp",
+                f"  chsmack -a System::Privileged {quoted}.tmp",
+                f"  mv {quoted}.tmp {quoted}",
+                "fi",
+            ]
+        )
+    lines.extend(
+        [
+            "systemctl daemon-reload",
+            f"systemctl start {shlex.quote(names['timer'])}",
+            f"printf 'UNINSTALL_ARMED={token}\\n'",
+        ]
+    )
+    output = transport.run("\n".join(lines))
+    if f"UNINSTALL_ARMED={token}" not in output:
+        raise BootstrapError("root uninstall finalizer returned an unexpected result")
+    return names
+
+
+def cleanup_uninstall_attempt_command(
+    token: str, file_hashes: dict[str, str], receipt_sha256: str
+) -> str:
+    """Remove only a hash-matched failed attempt before issuing a new token."""
+    if re.fullmatch(r"[0-9a-f]{64}", receipt_sha256) is None:
+        raise BootstrapError("invalid failed uninstall receipt hash")
+    names = _uninstall_names(token)
+    service, timer = uninstall_finalizer_units(token)
+    payloads = {
+        names["script"]: uninstall_finalizer_script(token, file_hashes),
+        "/run/systemd/system/" + names["service"]: service,
+        "/run/systemd/system/" + names["timer"]: timer,
+    }
+    lines = ["set -eu"]
+    lines.extend(
+        [
+            f"systemctl stop {shlex.quote(names['timer'])} 2>/dev/null || true",
+            "i=0",
+            f"while test \"$i\" -lt 50; do pid=$(systemctl show {shlex.quote(names['service'])} -p MainPID --value 2>/dev/null || printf 0); test \"${{pid:-0}}\" = 0 && break; i=$((i + 1)); sleep 0.1; done",
+            f"pid=$(systemctl show {shlex.quote(names['service'])} -p MainPID --value 2>/dev/null || printf 0)",
+            'test "${pid:-0}" = 0',
+        ]
+    )
+    for path, data in payloads.items():
+        quoted = shlex.quote(path)
+        lines.extend(
+            [
+                f"if test -e {quoted} || test -L {quoted}; then",
+                f"  test -f {quoted} && test ! -L {quoted}",
+                f"  test \"$(sha256sum {quoted} | cut -d' ' -f1)\" = {_sha(data)}",
+                f"  rm -- {quoted}",
+                "fi",
+            ]
+        )
+    receipt = shlex.quote(names["receipt"])
+    lines.extend(
+        [
+            f"test -f {receipt} && test ! -L {receipt}",
+            f"test \"$(sha256sum {receipt} | cut -d' ' -f1)\" = {receipt_sha256}",
+            f"rm -- {receipt}",
+            f"if test -e {shlex.quote(names['receipt_temp'])} || test -L {shlex.quote(names['receipt_temp'])}; then",
+            f"  test -f {shlex.quote(names['receipt_temp'])} && test ! -L {shlex.quote(names['receipt_temp'])}",
+            f"  test \"$(stat -c '%u:%g' {shlex.quote(names['receipt_temp'])})\" = 0:0",
+            f"  rm -- {shlex.quote(names['receipt_temp'])}",
+            "fi",
+            "systemctl daemon-reload",
+            "printf 'failed uninstall attempt cleaned\\n'",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def wait_uninstall_receipt(tv_address: str, token: str, timeout: float = 30) -> dict[str, object]:
+    names = _uninstall_names(token)
+    deadline = time.monotonic() + timeout
+    last_error: BaseException | None = None
+    while time.monotonic() < deadline:
+        try:
+            with Sync(tv_address, timeout=min(10, max(1, deadline - time.monotonic()))) as sync:
+                raw = sync.get(names["receipt"], limit=16384)
+        except (OSError, TimeoutError, SdbError) as exc:
+            last_error = exc
+            time.sleep(0.5)
+            continue
+        try:
+            value = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ReceiptIntegrityError("uninstall receipt was present but malformed") from exc
+        if not isinstance(value, dict) or value.get("schema") != 1 or value.get("token") != token:
+            raise ReceiptIntegrityError("uninstall receipt identity mismatch")
+        return value
+    raise BootstrapError(f"uninstall receipt was not available: {last_error}")
 
 
 def _port_open(host: str) -> bool:

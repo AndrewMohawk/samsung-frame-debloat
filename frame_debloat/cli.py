@@ -3,24 +3,33 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
+import hashlib
 import json
 import os
 import plistlib
 import re
+import secrets
 import shlex
 import sys
+import time
 import urllib.request
 import uuid
 from pathlib import Path
+from contextlib import contextmanager
 from typing import Any
 
 from .bootstrap import (
     BootstrapError,
+    ReceiptIntegrityError,
+    arm_root_uninstall,
     bootstrap_current_boot,
+    cleanup_uninstall_attempt_command,
     expected_recovery_asset_hashes,
     private_ipv4,
     sdb_preflight,
     state_directory,
+    wait_uninstall_receipt,
 )
 from .home import (
     HomeError,
@@ -64,6 +73,22 @@ def write_private_json_exclusive(path: Path, value: object) -> None:
         stream.write("\n")
         stream.flush()
         os.fsync(stream.fileno())
+
+
+@contextmanager
+def device_transaction_lock(tv_address: str, state_root: Path | None):
+    address = private_ipv4(tv_address)
+    directory = state_directory(address, state_root)
+    path = directory / ".transaction.lock"
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise DebloatError("another modifying transaction is already active for this TV") from exc
+        yield
+    finally:
+        os.close(fd)
 
 
 def _bounded_read(response: Any) -> bytes:
@@ -224,6 +249,10 @@ def validate_install_state(
         "debloat_verified_current_boot",
         "rollback_dispatched",
         "rolled_back_current_boot",
+        "uninstall_dispatching",
+        "uninstall_armed",
+        "uninstall_failed_recoverable",
+        "uninstalled_verified",
     }
     if phase not in allowed and not (
         isinstance(phase, str) and re.fullmatch(r"failed_during_manifest_step_(?:[1-9]|1[0-3])", phase)
@@ -233,6 +262,25 @@ def validate_install_state(
     expected_hashes = expected_recovery_asset_hashes(address, directory)
     if hashes != expected_hashes:
         raise DebloatError("install journal asset hashes do not match the local recovery material")
+    if phase in {
+        "uninstall_dispatching",
+        "uninstall_armed",
+        "uninstall_failed_recoverable",
+        "uninstalled_verified",
+    } and (not isinstance(state.get("uninstall_token"), str) or re.fullmatch(
+        r"uninstall-[0-9a-f]{16}", state["uninstall_token"]
+    ) is None):
+        raise DebloatError("uninstall journal has an invalid finalizer token")
+    if phase == "uninstall_failed_recoverable" and re.fullmatch(
+        r"[0-9a-f]{64}", str(state.get("uninstall_failed_receipt_sha256"))
+    ) is None:
+        raise DebloatError("failed uninstall journal is missing its receipt hash")
+    if phase == "uninstalled_verified" and (
+        re.fullmatch(r"[0-9a-f]{64}", str(state.get("uninstall_receipt_sha256"))) is None
+        or not isinstance(state.get("uninstall_verified_at"), int)
+        or state["uninstall_verified_at"] <= 0
+    ):
+        raise DebloatError("terminal uninstall journal is incomplete")
     return state
 
 
@@ -277,6 +325,32 @@ def _baseline_validation_lines(manifest: dict[str, Any], baseline: dict[str, Any
 
 def baseline_rollback_preflight_command(manifest: dict[str, Any], baseline: dict[str, Any]) -> str:
     return "\n".join(_baseline_validation_lines(manifest, baseline) + ["printf 'baseline rollback preflight ok\\n'"])
+
+
+def strict_baseline_postcondition_command(manifest: dict[str, Any], baseline: dict[str, Any]) -> str:
+    """Prove rollback is complete without accepting any applied-state alternative."""
+    lines = ["set -eu"]
+    for app in manifest["applications"]:
+        app_id = app["id"]
+        escaped = app_id.replace("'", "''")
+        expected = baseline["applications"][app_id]
+        lines.append(
+            "test \"$(sqlite3 -readonly /opt/dbspace/.pkgmgr_parser.db "
+            + q(f"SELECT COUNT(*)||':'||lower(MIN(app_disable))||':'||lower(MAX(app_disable)) FROM app_info WHERE appid='{escaped}';")
+            + f")\" = '1:{expected}:{expected}'"
+        )
+    for blocker in manifest["condition_blockers"]:
+        raw = blocker["path"]
+        path = q(raw)
+        if baseline["paths"][raw] == "absent":
+            lines.append(f"test ! -e {path} && test ! -L {path}")
+        else:
+            lines.append(f"test ! -L {path} && test \"$(stat -c '%u:%g:%a:%s' {path})\" = '0:0:644:0'")
+    for unit in manifest["runtime_masks"]:
+        path = q(f"/run/systemd/system/{unit}")
+        lines.append(f"test ! -e {path} && test ! -L {path}")
+    lines.append("printf 'strict rollback postconditions verified\\n'")
+    return "\n".join(lines)
 
 
 def baseline_rollback_command(manifest: dict[str, Any], baseline: dict[str, Any]) -> str:
@@ -501,8 +575,6 @@ def execute_install(tv_address: str, state_root: Path | None, manifest: dict[str
 
 def execute_root_recovery(tv_address: str, state_root: Path | None, manifest: dict[str, Any]) -> None:
     address = private_ipv4(tv_address)
-    identity = fetch_identity(address, 10)
-    require_compatible(identity, manifest["target"])
     directory = state_directory(address, state_root)
     try:
         baseline = json.loads((directory / "baseline.json").read_text(encoding="utf-8"))
@@ -511,6 +583,10 @@ def execute_root_recovery(tv_address: str, state_root: Path | None, manifest: di
         raise DebloatError(f"cannot read the local recovery transaction: {exc}") from exc
     validate_baseline(baseline, manifest)
     validate_install_state(state, address, directory, manifest)
+    if state["phase"].startswith("uninstall_") or state["phase"] == "uninstalled_verified":
+        raise DebloatError("recover-root is unavailable during or after root uninstall")
+    identity = fetch_identity(address, 10)
+    require_compatible(identity, manifest["target"])
     sdb_preflight(address, manifest["target"])
     transport, recovered_directory = bootstrap_current_boot(
         address, manifest["target"], state_root, timeout=45
@@ -534,9 +610,7 @@ def local_tls_transport(tv_address: str, state_root: Path | None, timeout: float
 
 def execute_local_rollback(tv_address: str, state_root: Path | None, manifest: dict[str, Any]) -> None:
     address = private_ipv4(tv_address)
-    identity = fetch_identity(address, 10)
-    require_compatible(identity, manifest["target"])
-    transport, directory = local_tls_transport(address, state_root)
+    directory = state_directory(address, state_root)
     baseline_path = directory / "baseline.json"
     try:
         baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
@@ -549,6 +623,13 @@ def execute_local_rollback(tv_address: str, state_root: Path | None, manifest: d
         raise DebloatError(f"cannot read install state: {exc}") from exc
     validate_baseline(baseline, manifest)
     validate_install_state(state, address, directory, manifest)
+    if state["phase"].startswith("uninstall_") or state["phase"] == "uninstalled_verified":
+        raise DebloatError("rollback is unavailable during or after root uninstall")
+    identity = fetch_identity(address, 10)
+    require_compatible(identity, manifest["target"])
+    transport, transport_directory = local_tls_transport(address, state_root)
+    if transport_directory != directory:
+        raise DebloatError("rollback transport returned an unexpected state directory")
     rollback_preflight = baseline_rollback_preflight_command(manifest, baseline)
     preflight_output = transport.run(rollback_preflight)
     if "baseline rollback preflight ok" not in preflight_output:
@@ -567,6 +648,277 @@ def execute_local_rollback(tv_address: str, state_root: Path | None, manifest: d
     write_private_json(state_path, state)
     print("Recorded application, blocker and runtime-mask state restored.")
     print("The current-boot root service remains available for recovery.")
+
+
+def bootstrap_stage_absent_command(state: dict[str, Any]) -> str:
+    """Prove that the exact root bootstrap staging paths were already cleaned."""
+    stage = q(state["stage"])
+    archive = q(f"/home/owner/share/tmp/sdk_tools/on-demand/{state['package']}.tar.gz")
+    signature = q(f"/home/owner/share/tmp/sdk_tools/on-demand/{state['package']}.tar.gz.signature")
+    return "\n".join(
+        [
+            "set -eu",
+            f"test ! -e {stage} && test ! -L {stage}",
+            f"test ! -e {archive} && test ! -L {archive}",
+            f"test ! -e {signature} && test ! -L {signature}",
+            "printf 'bootstrap staging absent\\n'",
+        ]
+    )
+
+
+def _uninstall_asset_digest(state: dict[str, Any]) -> str:
+    encoded = json.dumps(state["asset_hashes"], sort_keys=True, separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _validate_uninstall_receipt(
+    receipt: dict[str, Any], token: str, state: dict[str, Any]
+) -> dict[str, Any]:
+    expected = {
+        "schema": 1,
+        "token": token,
+        "status": "success",
+        "phase": "complete",
+        "asset_digest": _uninstall_asset_digest(state),
+        "root_directory": "absent",
+        "root_unit_load_state": "not-found",
+        "root_unit_active_state": "inactive",
+        "root_unit_main_pid": "0",
+    }
+    if not isinstance(receipt, dict):
+        raise DebloatError("uninstall receipt had an unexpected format")
+    normalized = dict(receipt)
+    normalized["root_unit_main_pid"] = str(normalized.get("root_unit_main_pid"))
+    if any(normalized.get(key) != value for key, value in expected.items()):
+        raise DebloatError("uninstall receipt did not prove complete root removal")
+    try:
+        uuid.UUID(str(normalized.get("boot_id")))
+    except (ValueError, AttributeError):
+        raise DebloatError("uninstall receipt had an invalid boot identity") from None
+    if set(normalized) != {*expected, "boot_id"}:
+        raise DebloatError("uninstall receipt contained unexpected fields")
+    return normalized
+
+
+def _validate_failure_receipt(
+    receipt: dict[str, Any], token: str, state: dict[str, Any]
+) -> dict[str, Any]:
+    if not isinstance(receipt, dict):
+        raise DebloatError("failed uninstall receipt had an unexpected format")
+    normalized = dict(receipt)
+    normalized["root_unit_main_pid"] = str(normalized.get("root_unit_main_pid"))
+    expected = {
+        "schema": 1,
+        "token": token,
+        "status": "failure",
+        "asset_digest": _uninstall_asset_digest(state),
+        "root_directory": "unknown",
+        "root_unit_load_state": "unknown",
+        "root_unit_active_state": "unknown",
+        "root_unit_main_pid": "unknown",
+    }
+    if any(normalized.get(key) != value for key, value in expected.items()):
+        raise DebloatError("failed uninstall receipt did not match this transaction")
+    if not isinstance(normalized.get("phase"), str) or not normalized["phase"]:
+        raise DebloatError("failed uninstall receipt had no failure phase")
+    try:
+        uuid.UUID(str(normalized.get("boot_id")))
+    except (ValueError, AttributeError):
+        raise DebloatError("failed uninstall receipt had an invalid boot identity") from None
+    if set(normalized) != {*expected, "phase", "boot_id"}:
+        raise DebloatError("failed uninstall receipt contained unexpected fields")
+    return normalized
+
+
+def _save_uninstall_receipt(directory: Path, receipt: dict[str, Any]) -> Path:
+    path = directory / "uninstall-receipt.json"
+    if path.exists():
+        try:
+            existing = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise DebloatError(f"cannot validate the existing uninstall receipt: {exc}") from exc
+        if existing != receipt:
+            raise DebloatError("existing uninstall receipt does not match the TV receipt")
+    else:
+        write_private_json_exclusive(path, receipt)
+    return path
+
+
+def _remote_receipt_sha256(receipt: dict[str, Any]) -> str:
+    field_order = (
+        "schema",
+        "token",
+        "status",
+        "phase",
+        "boot_id",
+        "asset_digest",
+        "root_directory",
+        "root_unit_load_state",
+        "root_unit_active_state",
+        "root_unit_main_pid",
+    )
+    ordered = {key: receipt[key] for key in field_order}
+    raw = (json.dumps(ordered, separators=(",", ":")) + "\n").encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _record_failed_uninstall(
+    receipt: dict[str, Any], token: str, state: dict[str, Any], state_path: Path, directory: Path
+) -> None:
+    verified = _validate_failure_receipt(receipt, token, state)
+    path = directory / f"uninstall-attempt-{token}.json"
+    if path.exists():
+        if json.loads(path.read_text(encoding="utf-8")) != verified:
+            raise DebloatError("saved failed uninstall receipt does not match the TV receipt")
+    else:
+        write_private_json_exclusive(path, verified)
+    state["phase"] = "uninstall_failed_recoverable"
+    state["uninstall_failed_receipt_sha256"] = _remote_receipt_sha256(receipt)
+    write_private_json(state_path, state)
+
+
+def _validate_retained_failed_attempt(directory: Path, state: dict[str, Any]) -> dict[str, Any]:
+    token = state["uninstall_token"]
+    path = directory / f"uninstall-attempt-{token}.json"
+    try:
+        receipt = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise DebloatError(f"cannot validate retained failed uninstall evidence: {exc}") from exc
+    verified = _validate_failure_receipt(receipt, token, state)
+    if _remote_receipt_sha256(verified) != state["uninstall_failed_receipt_sha256"]:
+        raise DebloatError("retained failed uninstall receipt hash does not match the journal")
+    return verified
+
+
+def _finish_uninstall(
+    receipt: dict[str, Any], token: str, state: dict[str, Any], state_path: Path, directory: Path
+) -> None:
+    verified = _validate_uninstall_receipt(receipt, token, state)
+    receipt_path = _save_uninstall_receipt(directory, verified)
+    state["phase"] = "uninstalled_verified"
+    state["uninstall_token"] = token
+    state["uninstall_receipt_sha256"] = hashlib.sha256(receipt_path.read_bytes()).hexdigest()
+    state["uninstall_verified_at"] = int(time.time())
+    write_private_json(state_path, state)
+
+
+def execute_full_uninstall(tv_address: str, state_root: Path | None, manifest: dict[str, Any]) -> None:
+    """Remove root only after a strict, fully rolled-back state proof."""
+    address = private_ipv4(tv_address)
+    directory = state_directory(address, state_root)
+    baseline_path = directory / "baseline.json"
+    state_path = directory / "install-state.json"
+    try:
+        baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise DebloatError(f"cannot read the local uninstall transaction: {exc}") from exc
+    validate_baseline(baseline, manifest)
+    validate_install_state(state, address, directory, manifest)
+    if state["phase"] == "uninstall_failed_recoverable":
+        _validate_retained_failed_attempt(directory, state)
+    if state["phase"] == "uninstalled_verified":
+        if (
+            re.fullmatch(r"[0-9a-f]{64}", str(state.get("uninstall_receipt_sha256"))) is None
+            or not isinstance(state.get("uninstall_verified_at"), int)
+            or state["uninstall_verified_at"] <= 0
+        ):
+            raise DebloatError("terminal uninstall journal is incomplete")
+        receipt_path = directory / "uninstall-receipt.json"
+        try:
+            raw = receipt_path.read_bytes()
+            receipt = json.loads(raw)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise DebloatError(f"cannot validate retained uninstall evidence: {exc}") from exc
+        if hashlib.sha256(raw).hexdigest() != state.get("uninstall_receipt_sha256"):
+            raise DebloatError("retained uninstall receipt hash does not match the journal")
+        _validate_uninstall_receipt(receipt, state["uninstall_token"], state)
+        print("Root uninstall was already verified; private local recovery evidence was retained.")
+        return
+    if state["phase"] not in {
+        "rolled_back_current_boot",
+        "uninstall_dispatching",
+        "uninstall_armed",
+        "uninstall_failed_recoverable",
+    }:
+        raise DebloatError("full uninstall requires a completed guarded rollback first")
+
+    token = state.get("uninstall_token")
+    if state["phase"] in {"uninstall_dispatching", "uninstall_armed"}:
+        try:
+            receipt = wait_uninstall_receipt(address, token, timeout=50)
+        except ReceiptIntegrityError:
+            raise
+        except BootstrapError:
+            receipt = None
+        if receipt is not None:
+            if receipt.get("status") == "failure":
+                _record_failed_uninstall(receipt, token, state, state_path, directory)
+                raise DebloatError("root uninstall failed safely; rerun uninstall to reconcile and retry")
+            _finish_uninstall(receipt, token, state, state_path, directory)
+            print("Root service and its TV-side credentials were removed and verified by SDB receipt.")
+            print(f"Private local evidence retained at: {directory}")
+            return
+
+    identity = fetch_identity(address, 10)
+    require_compatible(identity, manifest["target"])
+    transport, transport_directory = local_tls_transport(address, state_root)
+    if transport_directory != directory:
+        raise DebloatError("root transport returned an unexpected state directory")
+    try:
+        preflight = transport.run(preflight_command(manifest["target"]))
+    except (OSError, TimeoutError, TransportError):
+        if state["phase"] not in {
+            "uninstall_dispatching",
+            "uninstall_armed",
+            "uninstall_failed_recoverable",
+        }:
+            raise
+        sdb_preflight(address, manifest["target"])
+        transport, recovered_directory = bootstrap_current_boot(
+            address, manifest["target"], state_root, timeout=45
+        )
+        if recovered_directory != directory:
+            raise DebloatError("uninstall recovery returned an unexpected state directory")
+        preflight = transport.run(preflight_command(manifest["target"]))
+    if "root preflight ok" not in preflight:
+        raise DebloatError("root transport returned an unexpected preflight result")
+    if state["phase"] == "uninstall_failed_recoverable":
+        failed_hash = state.get("uninstall_failed_receipt_sha256")
+        cleanup = cleanup_uninstall_attempt_command(
+            token, state["asset_hashes"], failed_hash
+        )
+        cleaned = transport.run(cleanup)
+        if "failed uninstall attempt cleaned" not in cleaned:
+            raise DebloatError("failed uninstall attempt cleanup returned an unexpected result")
+        state.pop("uninstall_failed_receipt_sha256", None)
+        state["phase"] = "rolled_back_current_boot"
+        write_private_json(state_path, state)
+    strict = transport.run(strict_baseline_postcondition_command(manifest, baseline))
+    if "strict rollback postconditions verified" not in strict:
+        raise DebloatError("strict rollback verification returned an unexpected result")
+    cleanup_home_stage(transport, directory)
+    if inspect_home(transport) != "absent":
+        raise DebloatError("Home cleanup is not fully rolled back")
+    staging = transport.run(bootstrap_stage_absent_command(state))
+    if "bootstrap staging absent" not in staging:
+        raise DebloatError("root bootstrap staging cleanup was not verified")
+
+    if token is None:
+        token = "uninstall-" + secrets.token_hex(8)
+        state["uninstall_token"] = token
+    state["phase"] = "uninstall_dispatching"
+    write_private_json(state_path, state)
+    arm_root_uninstall(transport, address, directory, token)
+    state["phase"] = "uninstall_armed"
+    write_private_json(state_path, state)
+    receipt = wait_uninstall_receipt(address, token, timeout=45)
+    if receipt.get("status") == "failure":
+        _record_failed_uninstall(receipt, token, state, state_path, directory)
+        raise DebloatError("root uninstall failed safely; rerun uninstall to reconcile and retry")
+    _finish_uninstall(receipt, token, state, state_path, directory)
+    print("Root service and its TV-side credentials were removed and verified by SDB receipt.")
+    print(f"Private local evidence retained at: {directory}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -589,6 +941,10 @@ def build_parser() -> argparse.ArgumentParser:
     rollback.add_argument("--tv", required=True, help="one literal private IPv4 address")
     rollback.add_argument("--state-root", type=Path)
     rollback.add_argument("--execute", action="store_true", help="perform the guarded rollback")
+    uninstall = sub.add_parser("uninstall", help="remove root after a completed guarded rollback")
+    uninstall.add_argument("--tv", required=True, help="one literal private IPv4 address")
+    uninstall.add_argument("--state-root", type=Path)
+    uninstall.add_argument("--execute", action="store_true", help="perform the verified root teardown")
     return parser
 
 
@@ -600,20 +956,40 @@ def main(argv: list[str] | None = None) -> int:
         if args.action == "install" and not args.apply:
             install_plan(manifest)
         elif args.action == "install":
-            execute_install(args.tv, args.state_root, manifest)
+            with device_transaction_lock(args.tv, args.state_root):
+                execute_install(args.tv, args.state_root, manifest)
         elif args.action == "recover-root" and not args.apply:
             print("DRY RUN: recover-root will re-establish pinned root without changing the install baseline.")
         elif args.action == "recover-root":
-            execute_root_recovery(args.tv, args.state_root, manifest)
+            with device_transaction_lock(args.tv, args.state_root):
+                execute_root_recovery(args.tv, args.state_root, manifest)
         elif args.action == "rollback" and not args.execute:
             print("DRY RUN: rollback will validate every tracked object, then restore the recorded baseline.")
         elif args.action == "rollback":
-            execute_local_rollback(args.tv, args.state_root, manifest)
+            with device_transaction_lock(args.tv, args.state_root):
+                execute_local_rollback(args.tv, args.state_root, manifest)
+        elif args.action == "uninstall" and not args.execute:
+            print("DRY RUN: uninstall requires a completed rollback, proves the stock state, then removes root.")
+        elif args.action == "uninstall":
+            with device_transaction_lock(args.tv, args.state_root):
+                execute_full_uninstall(args.tv, args.state_root, manifest)
         elif args.action == "status":
             address = private_ipv4(args.tv)
+            directory = state_directory(address, args.state_root)
+            try:
+                baseline = json.loads((directory / "baseline.json").read_text(encoding="utf-8"))
+                state = json.loads((directory / "install-state.json").read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise DebloatError(f"cannot read install state for status: {exc}") from exc
+            validate_baseline(baseline, manifest)
+            validate_install_state(state, address, directory, manifest)
+            if state["phase"].startswith("uninstall_") or state["phase"] == "uninstalled_verified":
+                raise DebloatError("status is unavailable during or after root uninstall")
             identity = fetch_identity(address, 10)
             require_compatible(identity, manifest["target"])
-            transport, _ = local_tls_transport(address, args.state_root)
+            transport, transport_directory = local_tls_transport(address, args.state_root)
+            if transport_directory != directory:
+                raise DebloatError("status transport returned an unexpected state directory")
             transport.run(preflight_command(manifest["target"]))
             print(transport.run(status_command(manifest)), end="")
         if args.action == "identify":

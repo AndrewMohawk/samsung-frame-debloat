@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import shutil
 import socket
@@ -95,6 +96,119 @@ class BootstrapTests(unittest.TestCase):
             ["/bin/sh", "-n"], input=script, text=True, capture_output=True, check=False
         )
         self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_uninstall_finalizer_is_delayed_exact_and_valid_shell(self):
+        token = "uninstall-0123456789abcdef"
+        hashes = {
+            "frame-root-shell.sh": "1" * 64,
+            "frame-debloat-root.service": "2" * 64,
+            "server.key": "3" * 64,
+            "server.crt": "4" * 64,
+            "client.crt": "5" * 64,
+        }
+        script = bootstrap.uninstall_finalizer_script(token, hashes).decode("ascii")
+        checked = subprocess.run(
+            ["/bin/sh", "-n"], input=script, text=True, capture_output=True, check=False
+        )
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertLess(script.index("rm -- /opt/frame-debloat-root/enabled"), script.index("systemctl stop frame-debloat-root.service"))
+        self.assertLess(script.index("systemctl stop frame-debloat-root.service"), script.index("rm -- /run/systemd/system/frame-debloat-root.service"))
+        self.assertLess(script.index("mv /opt/frame-debloat-root"), script.index("rm -- \"$tomb/client.crt\""))
+        self.assertIn('write_receipt success x x x absent not-found inactive 0', script)
+        self.assertLess(script.index("rm -f -- /run/systemd/system/frame-debloat-uninstall-0123456789abcdef.timer"), script.index("write_receipt success"))
+        self.assertIn("receipt_tmp=/opt/.frame-debloat-uninstall-0123456789abcdef.receipt.json", script)
+        self.assertNotIn('$receipt.tmp', script)
+        self.assertIn("trap 'recover 143' TERM", script)
+        service, timer = bootstrap.uninstall_finalizer_units(token)
+        self.assertIn(b"Type=oneshot", service)
+        self.assertIn(b"OnActiveSec=5s", timer)
+
+    def test_uninstall_token_is_strict(self):
+        hashes = {"frame-debloat-root.service": "2" * 64}
+        for token in ("uninstall-short", "uninstall-0123456789abcdeg", "../../unsafe"):
+            with self.subTest(token=token), self.assertRaises(bootstrap.BootstrapError):
+                bootstrap.uninstall_finalizer_script(token, hashes)
+
+    def test_uninstall_preflight_requires_every_root_hash_and_real_newlines(self):
+        hashes = {
+            "frame-root-shell.sh": "1" * 64,
+            "frame-debloat-root.service": "2" * 64,
+            "server.key": "3" * 64,
+            "server.crt": "4" * 64,
+            "client.crt": "5" * 64,
+        }
+        command = bootstrap.root_artifact_preflight_command(hashes)
+        self.assertIn("client.crt\nenabled\nframe-debloat-root.service", command)
+        self.assertNotIn("client.crt\\\\nenabled", command)
+        incomplete = dict(hashes)
+        incomplete.pop("server.key")
+        with self.assertRaisesRegex(bootstrap.BootstrapError, "every exact"):
+            bootstrap.root_artifact_preflight_command(incomplete)
+
+    def test_failed_uninstall_cleanup_is_hash_bounded_and_valid_shell(self):
+        token = "uninstall-0123456789abcdef"
+        hashes = {
+            "ArchiveRoot.dll": "0" * 64,
+            "ArchiveRoot.runtimeconfig.json": "0" * 64,
+            "frame-root-shell.sh": "1" * 64,
+            "frame-debloat-root.service": "2" * 64,
+            "server.key": "3" * 64,
+            "server.crt": "4" * 64,
+            "client.crt": "5" * 64,
+        }
+        command = bootstrap.cleanup_uninstall_attempt_command(token, hashes, "a" * 64)
+        checked = subprocess.run(
+            ["/bin/sh", "-n"], input=command, text=True, capture_output=True, check=False
+        )
+        self.assertEqual(checked.returncode, 0, checked.stderr)
+        self.assertIn("sha256sum", command)
+        self.assertNotIn("rm -rf", command)
+
+    def test_uninstall_receipt_parser_checks_identity(self):
+        token = "uninstall-0123456789abcdef"
+        names = bootstrap._uninstall_names(token)
+
+        class FakeSync:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def get(self, path, limit):
+                self_path = path
+                assert self_path == names["receipt"]
+                return json.dumps({"schema": 1, "token": token, "status": "success"}).encode()
+
+        import unittest.mock as mock
+        with mock.patch.object(bootstrap, "Sync", FakeSync):
+            receipt = bootstrap.wait_uninstall_receipt("192.168.1.50", token, timeout=1)
+        self.assertEqual(receipt["token"], token)
+
+    def test_present_wrong_token_receipt_is_an_integrity_error(self):
+        token = "uninstall-0123456789abcdef"
+
+        class FakeSync:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def get(self, path, limit):
+                return json.dumps({"schema": 1, "token": "uninstall-fedcba9876543210"}).encode()
+
+        import unittest.mock as mock
+        with mock.patch.object(bootstrap, "Sync", FakeSync), self.assertRaises(
+            bootstrap.ReceiptIntegrityError
+        ):
+            bootstrap.wait_uninstall_receipt("192.168.1.50", token, timeout=1)
 
     def test_sdb_upload_can_stage_private_keys_as_mode_0600(self):
         sync = object.__new__(sdb.Sync)

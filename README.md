@@ -103,11 +103,20 @@ original install journal and immutable baseline:
 
 Rollback first verifies all tracked objects. It then removes the Home overlays, restores the verified native image, restores each application's recorded enabled or disabled state, removes only blockers and masks created by this transaction, and leaves root available for recovery.
 
+After rollback has completed, a separate dry-run-first command removes the root listener and its TV-side credentials:
+
+```sh
+.venv/bin/frame-debloat uninstall --tv 192.168.1.50
+.venv/bin/frame-debloat uninstall --tv 192.168.1.50 --execute
+```
+
+Uninstall rechecks the exact target, recorded baseline, stock Home hashes and mounts, bootstrap staging paths, root directory contents, file hashes, modes, ownership, running unit, and process ID. It then schedules a delayed one-shot finalizer so the TLS command can return before its own service is stopped. The finalizer removes the runtime unit and exact root files, confirms port 26446 is no longer listening, and writes a token-bound receipt to owner-readable SDK staging. The computer retrieves and validates that receipt over SDB before recording completion. Local credentials, journals, baseline, and the receipt are retained as private recovery evidence.
+
 ## Current limitation: reboot persistence
 
 This release establishes root and the Home overlays for the **current boot**. The application disable flags, condition blockers, managed Home payload, and native-image backup are persistent, but the runtime masks, bind mounts, and mTLS root service disappear at reboot. `recover-root` restores authenticated access so the guarded rollback can also recognize and restore that rebooted Home state.
 
-The research TV has an owner-user boot helper that successfully restored root and Home across earlier physical power cycles. A later SMACK-label correction passed a same-boot replay but has not had another changed-boot-ID test. That device-specific boot helper is therefore not enabled by this first public installer. The next release gate is a clean second-device install followed by a physical reboot, rollback, interrupted-install recovery, and full uninstall.
+The research TV has an owner-user boot helper that successfully restored root and Home across earlier physical power cycles. A later SMACK-label correction passed a same-boot replay but has not had another changed-boot-ID test. That device-specific boot helper is therefore not enabled by this first public installer. The full uninstall is implemented and covered by offline transaction tests, but has not been run on the research TV or a second device. The next release gate is a clean second-device install followed by a physical reboot, rollback, interrupted-install recovery, and full uninstall.
 
 ## Privacy choices still use Samsung's UI
 
@@ -123,6 +132,6 @@ All automated tests are offline:
 PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-The suite covers the exact target manifest, dry-run behavior, private-address gate, packaged asset hashes, certificate permissions and pinning, filename bound, the generated TLS shell and client end to end on localhost, shell syntax, postconditions, and two-pass baseline rollback.
+The suite covers the exact target manifest, dry-run behavior, private-address gate, packaged asset hashes, certificate permissions and pinning, filename bound, the generated TLS shell and client end to end on localhost, shell syntax, postconditions, two-pass baseline rollback, delayed uninstall generation, receipt validation, and resumable uninstall journaling.
 
 See [`docs/ROOT.md`](docs/ROOT.md) for the root chain and [`docs/SAFETY.md`](docs/SAFETY.md) for the failure and recovery boundaries.
