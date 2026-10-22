@@ -1,0 +1,57 @@
+name: Offline tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Python ${{ matrix.python-version }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      - name: Install package
+        run: python -m pip install .
+
+      - name: Run offline suite
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python -m unittest discover -s tests -v
+
+      - name: Build wheel
+        run: python -m pip wheel . --no-deps --wheel-dir dist
+
+      - name: Audit wheel contents
+        run: |
+          python - <<'PY'
+          import zipfile
+          from pathlib import Path
+
+          wheels = list(Path("dist").glob("*.whl"))
+          assert len(wheels) == 1, wheels
+          with zipfile.ZipFile(wheels[0]) as archive:
+              names = archive.namelist()
+              assert "frame_debloat/manifest.json" in names
+              assert any(name.endswith("/share/doc/samsung-frame-debloat/NOTICE.md") for name in names)
+              assert "frame_debloat/licenses/ArchiveRoot-UNLICENSE.txt" in names
+              assert "frame_debloat/licenses/Mono.Cecil-LICENSE.txt" in names
+              assert not any(name.endswith((".key", ".crt")) for name in names)
+              forbidden = ("baseline.json", "install-state.json", "bootstrap-state.json", "uninstall-receipt.json")
+              assert not any(item in name for name in names for item in forbidden)
+          PY

@@ -42,8 +42,7 @@ from .home import (
 from .transport import TlsRootTransport, TransportError
 
 
-ROOT = Path(__file__).resolve().parent.parent
-MANIFEST_PATH = ROOT / "manifest.json"
+MANIFEST_PATH = Path(__file__).resolve().parent / "manifest.json"
 MAX_IDENTITY_BYTES = 1024 * 1024
 
 

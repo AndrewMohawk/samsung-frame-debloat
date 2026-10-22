@@ -24,6 +24,7 @@ packages = ["frame_debloat"]
 
 [tool.setuptools.package-data]
 frame_debloat = [
+  "manifest.json",
   "assets/ArchiveRoot.dll",
   "assets/ArchiveRoot.runtimeconfig.json",
   "home_patcher/Mono.Cecil.dll",

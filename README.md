@@ -21,7 +21,7 @@ Other sizes, model years, regions, and firmware revisions are unsupported. The i
 
 ## What it does
 
-The complete service and package change list is in [`manifest.json`](manifest.json):
+The complete service and package change list is in [`frame_debloat/manifest.json`](frame_debloat/manifest.json):
 
 - Disables nine selected Samsung advertising, analytics, ACR, TV Plus, Remote PC, and Workspace application IDs without uninstalling them.
 - Installs three exact condition blockers for four advertising and TV Plus services.
