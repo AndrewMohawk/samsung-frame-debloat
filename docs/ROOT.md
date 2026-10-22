@@ -1,41 +1,23 @@
-# Root transport and the proven mechanism
+# Root bootstrap
 
-This debloater does not acquire root. It consumes a root command transport which the owner configures explicitly.
+This installer packages the root chain demonstrated on the owned `QN55LS03FAFXZA` running `T-PTMFAKUC-0090-1301.0`.
 
-## What worked on the tested television
+1. The tool reads the public Samsung and AirPlay identity endpoints and requires the exact target tuple.
+2. It opens SDB only at the explicitly supplied private IPv4 address and requires the exact banner `device::QN55LS03FAFXZA::0`, Tizen 9.0, and ARMv7 capability fields.
+3. A bounded `appinstall` package-filename injection runs a short command as the SDK user. The request may close before SDB reports a conventional success result, so the installer never treats the transport close as proof.
+4. The command starts the locally authored `ArchiveRoot.dll`. Inside a private mount namespace it temporarily bind-mounts an ephemeral archive verification key and a one-line UID-0 passwd view, then invokes Samsung's `sdbd-tarlauncher` on a freshly signed archive.
+5. The root archive installs a small OpenSSL service for the current boot. The TV verifies the per-device client certificate; the client pins the TV server certificate by its DER SHA-256 digest.
+6. Only a successful pinned connection returning UID 0, `armv7l`, and the `System::Privileged` context advances the transaction.
+7. The randomly named SDK staging directory, archive, signature, and ephemeral signing material are removed after verification.
 
-Developer Mode exposed Samsung's SDB service, but the retail capability response reported both interactive-shell support and SDB root permission as disabled.
+The stock `/etc/passwd` and `/usr/share/sdbd/public.pem` are only overlaid inside the helper's private mount namespace. The installer does not replace either stock file.
 
-The first bounded command path came from SDB's application installer. A crafted package filename caused command substitution in the install path. The installer evaluated it twice, so the proof used a unique gate and a fixed action. It initially ran as the unprivileged `sdk` account.
+The packaged `ArchiveRoot.dll` is locally authored and checksum pinned. Its runtime configuration selects the .NET 6 runtime present in this firmware. No Samsung binary or signing identity is included.
 
-The firmware also contained Samsung executables with the capabilities required to create a private mount namespace and invoke the signed-archive launcher. Inside that private namespace, temporary account and verification-key views allowed the launcher to verify a newly signed, one-member archive. The archive's fixed action ran with real and effective UID and GID 0. Hashes of the global `/etc/passwd` and stock SDB verification key matched before and after, and the temporary stage was removed.
+## Authentication
 
-The long-lived root service used OpenSSL on TCP 26446 with mutual TLS:
+Each owner gets a new RSA server key and client key. Private files are created under a mode-0700 state directory with mode 0600. The client key is never uploaded. The TV receives its server key, server certificate, and the public client certificate. OpenSSL accepts one certificate-authenticated connection, then systemd starts a fresh listener.
 
-- The client pinned the television's server certificate.
-- The television accepted only the owner's client certificate.
-- The listener was restricted to the TV's LAN address and the owner's client address.
-- Each connection handled one command session, exited, and was restarted by systemd.
+## Persistence boundary
 
-Those certificates and network values belong to that one installation and are intentionally absent here.
-
-## Persistence result
-
-The tested persistence design used the Tizen `owner` user manager. An owner unit temporarily changed Developer Host to loopback, submitted a fixed signed archive through TV-local SDB, restored Developer Host, and waited for the root listener. The root action recreated the runtime root service and later the Remote PC masks.
-
-An earlier root revision and an earlier Home revision each survived a physical power cycle. A later update failed because two persistent files had the `System::Privileged` SMACK label, which prevented the owner user manager from loading them. Relabelling the unchanged files `User::App::Shared` fixed a same-boot replay. A new changed-boot-ID test was not performed after that final label repair, and firmware-update survival is unknown.
-
-For that reason this repository does not package the original signed startup archive as a generally proven installer. It expects an owner-supplied root transport and makes no persistence claim.
-
-## Transport contract
-
-`root_command` is a JSON array of local program arguments. The CLI appends one remote shell program as its final argument. The client must:
-
-1. Authenticate the intended TV and pin its server identity.
-2. Send the supplied string as one shell command without evaluating it locally.
-3. Return the remote command's exit status.
-4. Write remote standard output and error to its own standard streams.
-
-Before changing anything, this tool independently checks the public model, firmware, and operating-system identity. It then asks the transport to verify UID 0, `armv7l`, and the `System::Privileged` SMACK context.
-
-Do not use a generic unauthenticated network shell as the transport.
+The first installer release intentionally stops at current-boot root. The research TV's persistence design used an owner-user systemd unit, TV-local SDB, a fixed signed archive, recovery markers, and exact SMACK labels. Earlier revisions passed physical power cycles. The final label correction has only a same-boot replay, so the generalized installer does not claim or enable reboot persistence yet.

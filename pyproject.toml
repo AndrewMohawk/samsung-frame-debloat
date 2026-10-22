@@ -4,16 +4,34 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "samsung-frame-debloat"
-version = "0.1.0"
-description = "Dry-run-first controls for one verified 2025 Samsung Frame firmware"
+version = "0.2.0"
+description = "Exact-firmware root bootstrap and debloat controls for the 2025 Samsung Frame"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
 authors = [{name = "Andrew MacPherson"}]
 classifiers = ["Programming Language :: Python :: 3", "License :: OSI Approved :: MIT License"]
+dependencies = ["cryptography>=42"]
 
 [project.scripts]
 frame-debloat = "frame_debloat.cli:main"
 
 [tool.setuptools]
 packages = ["frame_debloat"]
+
+[tool.setuptools.package-data]
+frame_debloat = [
+  "assets/ArchiveRoot.dll",
+  "assets/ArchiveRoot.runtimeconfig.json",
+  "home_patcher/Mono.Cecil.dll",
+  "home_patcher/Mono.Cecil.Mdb.dll",
+  "home_patcher/Mono.Cecil.Pdb.dll",
+  "home_patcher/Mono.Cecil.Rocks.dll",
+  "home_patcher/OwnerBanner.dll",
+  "home_patcher/Patcher.deps.json",
+  "home_patcher/Patcher.dll",
+  "home_patcher/Patcher.runtimeconfig.json",
+  "home_patcher/banner.png",
+  "licenses/ArchiveRoot-UNLICENSE.txt",
+  "licenses/Mono.Cecil-LICENSE.txt",
+]

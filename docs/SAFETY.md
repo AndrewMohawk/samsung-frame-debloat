@@ -1,40 +1,53 @@
-# Safety, scope, and recovery
+# Safety and recovery
 
-## Read this first
+## Hard stops
 
-The manifest was observed on one United States 55-inch 2025 Frame running firmware `T-PTMFAKUC-0090-1301.0`. Samsung can change package IDs, service conditions, dependencies, and Home behavior in any firmware update. The CLI refuses a firmware mismatch.
+The installer makes no TV connection without `--apply`. A modifying run stops before mutation when any of these checks fail:
 
-Use this only on a television you own or are authorized to administer. Keep ordinary physical control of the TV and do not experiment during a firmware update.
+- The address is not one literal private IPv4 address.
+- Public model, firmware, or operating-system identity differs.
+- The SDB banner, platform, or CPU architecture differs.
+- A packaged helper or patcher hash differs.
+- TCP 26446 already belongs to an unrecognized service.
+- Local credentials are incomplete or have unsafe permissions.
+- The stock Home assembly or native-image hash differs.
+- A task-owned persistent directory already exists.
 
-## Staged workflow
+## Transaction evidence
 
-1. Run `identify` and save the output for yourself.
-2. Run `status` before making changes.
-3. Run dry-run `apply` and inspect `manifest.json`.
-4. Keep the rollback command available in another terminal.
-5. Run `apply --execute`.
-6. Run `status`, then check Home, streaming playback, the remote, Art Mode, and SmartThings.
-7. Roll back if a feature you use is affected.
+Private state is stored under `~/.local/share/samsung-frame-debloat/TV_IP/` by default. It contains:
 
-No reboot is required by this repository. The two Remote PC masks are runtime-only and disappear naturally at reboot unless a separate boot helper recreates them.
+- Per-device mutual-TLS credentials and the pinned server fingerprint.
+- `install-state.json`, including the random root package name, target identity, asset hashes, and last verified phase.
+- `bootstrap-state.json`, used only to clean interrupted staging and recover current-boot root without replacing the install journal.
+- `home-stage.json`, the exact random Home upload path used to remove an interrupted pre-commit stage safely.
+- `baseline.json`, containing the original application flags and whether each blocker or mask existed before the run.
+- The owner's original Home assemblies and locally generated patched copies.
 
-## Recovery properties
+Do not publish or share this directory.
 
-- Applications remain installed; rollback changes their global flag back to enabled.
-- Condition blockers are empty files on writable storage. Rollback refuses to remove one if its owner, group, mode, or size changed.
-- Remote PC masks are symlinks under `/run`. Rollback refuses to remove a path that is no longer an exact symlink to `/dev/null`.
-- The tool does not alter the read-only firmware filesystem, bootloader, kernel, `/etc/passwd`, or the stock SDB verification key.
+## Ambiguous transport failures
 
-Rollback reopens the service conditions and application flags. It leaves service startup to normal activation or a later boot so that rollback does not unexpectedly interrupt foreground playback.
+An SDB close or network timeout after dispatch is not proof that a command failed. The root bootstrap reconciles by attempting the pinned root proof; it does not blindly replay a second root action. Later shell commands are not automatically replayed after an ambiguous disconnect.
 
-## Known limitations
+## Rollback
 
-- There is no second-device end-to-end result yet.
-- The tool does not acquire or persist root.
-- The tool does not automate Samsung's privacy-consent UI.
-- It does not redistribute or apply the Samsung Home assembly patches used on the original TV.
-- Runtime Remote PC masks are not persistent by themselves.
-- Firmware-update survival is untested.
-- This does not prove that every telemetry route is disabled or that previously collected information was deleted.
-- The before/after process snapshots were not a controlled performance benchmark.
-- Rooting and changing package state can create local security and diagnostic records.
+Baseline rollback validates every application row, blocker, and mask before its first baseline mutation. Drift stops rollback without making those baseline changes. The Home rollback verifies the exact managed script and stock native-image backup before removing mounts or restoring the native image.
+
+The current-boot root service remains available after rollback so recovery can be inspected. A full uninstall command will be added only after the clean second-device and reboot test.
+
+## Recovery
+
+If root bootstrap fails before TCP 26446 appears, leave Developer Mode enabled and retain the local state directory. Do not create a new certificate set over the partial state. If SDB is unavailable, restore the Host PC IP in the TV's Developer Mode menu and restart the TV before retrying a read-only status check.
+
+Bootstrap staging is mode 0700 and the staged server key is mode 0600. A later bootstrap uses the separate bootstrap journal to remove only the prior random transaction's staging files before creating a new stage.
+
+The clean-device installer requires both Remote PC runtime mask paths to be absent in the captured baseline. It refuses preexisting runtime masks because `/run` is cleared at reboot and their original state could not be restored honestly after a changed boot.
+
+After a reboot, run `recover-root --apply` before status or rollback. It reuses the pinned certificates and keeps `install-state.json` and `baseline.json` intact. Home rollback accepts the fully active overlay, the expected rebooted state with its mounts gone, and independently verified partial rollback states.
+
+If Home setup stops after creating `/opt/frame-managed-home-2025`, do not delete it manually. It may contain the only verified backup of `CompTerra.ni.dll`. Use the recorded hashes and root recovery transport to reconcile it first.
+
+## Evidence boundary
+
+The underlying stages worked on one owned TV. This combined installer is locally tested and remains experimental until a second compatible television completes install, changed-boot verification, guarded rollback, interruption recovery, and uninstall. It does not claim compatibility with any other model or firmware.

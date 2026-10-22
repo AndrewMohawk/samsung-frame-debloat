@@ -5,3 +5,10 @@ __pycache__/
 dist/
 build/
 *.egg-info/
+*.key
+*.crt
+server-pin.sha256
+baseline.json
+install-state.json
+bootstrap-state.json
+home-stage.json

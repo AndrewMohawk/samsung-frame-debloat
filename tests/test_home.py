@@ -1,0 +1,55 @@
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from frame_debloat import home
+
+
+class HomePatchTests(unittest.TestCase):
+    def test_patcher_bundle_matches_release_hashes(self):
+        home.verify_patcher()
+
+    def test_home_scripts_are_posix_shell_syntax(self):
+        for script in (home.home_apply_script(), home.home_rollback_script()):
+            checked = subprocess.run(
+                ["/bin/sh", "-n"], input=script, text=True, capture_output=True, check=False
+            )
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+
+    def test_home_inspector_and_rollback_accept_resumable_managed_states(self):
+        rollback = home.home_rollback_script()
+        self.assertIn('if test -e "$backup"', rollback)
+        self.assertIn('if awk -v p="$target"', rollback)
+        self.assertIn('if test -e "$backup"; then mv', rollback)
+
+    def test_random_home_stage_is_journaled_and_cleanable(self):
+        calls = []
+
+        class FakeTransport:
+            def run(self, command):
+                calls.append(command)
+                return ""
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            stage = "/opt/frame-debloat-home-stage-0123456789ab"
+            home._home_stage_journal(directory, stage, False)
+            home.cleanup_home_stage(FakeTransport(), directory)
+            self.assertEqual((directory / "home-stage.json").stat().st_mode & 0o077, 0)
+        self.assertIn(stage, calls[0])
+        self.assertIn("rm -rf --", calls[0])
+
+    def test_home_patch_is_hard_gated_to_exact_firmware_hashes(self):
+        self.assertEqual(
+            home.STOCK_HASHES["CompHome.dll"],
+            "ec4541301a818efd308461c900efde0524f2243226c2db951b1f63674fcff35f",
+        )
+        self.assertEqual(
+            home.STOCK_HASHES["CompTerra.ni.dll"],
+            "9f53a6e099af96b7f69413fd7e2413c70bb9eaaef5222a4c035f68187d8987ec",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -3,16 +3,34 @@
 from __future__ import annotations
 
 import argparse
-import ipaddress
 import json
+import os
 import plistlib
 import re
 import shlex
-import subprocess
 import sys
 import urllib.request
+import uuid
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
+
+from .bootstrap import (
+    BootstrapError,
+    bootstrap_current_boot,
+    expected_recovery_asset_hashes,
+    private_ipv4,
+    sdb_preflight,
+    state_directory,
+)
+from .home import (
+    HomeError,
+    cleanup_home_stage,
+    inspect_home,
+    install_home,
+    preflight_host as home_preflight_host,
+    rollback_home,
+)
+from .transport import TlsRootTransport, TransportError
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -28,32 +46,24 @@ def load_manifest() -> dict[str, Any]:
     return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
 
 
-def load_config(path: Path) -> dict[str, Any]:
-    try:
-        config = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise DebloatError(f"cannot read config {path}: {exc}") from exc
-    address = config.get("tv_address")
-    command = config.get("root_command")
-    timeout = config.get("timeout_seconds", 30)
-    if not isinstance(address, str) or not address:
-        raise DebloatError("tv_address must be one host or IP address")
-    try:
-        parsed_address = ipaddress.ip_address(address)
-        if parsed_address.version != 4:
-            raise DebloatError("tv_address currently supports IPv4 or a DNS hostname")
-    except ValueError:
-        hostname = re.fullmatch(
-            r"(?=.{1,253}\Z)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*",
-            address,
-        )
-        if hostname is None:
-            raise DebloatError("tv_address must be one IPv4 address or DNS hostname")
-    if not isinstance(command, list) or not command or not all(isinstance(v, str) and v for v in command):
-        raise DebloatError("root_command must be a non-empty JSON array of arguments")
-    if not isinstance(timeout, (int, float)) or not 1 <= timeout <= 300:
-        raise DebloatError("timeout_seconds must be between 1 and 300")
-    return config
+def write_private_json(path: Path, value: object) -> None:
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump(value, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    os.replace(temporary, path)
+
+
+def write_private_json_exclusive(path: Path, value: object) -> None:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump(value, stream, indent=2, sort_keys=True)
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
 
 
 def _bounded_read(response: Any) -> bytes:
@@ -93,30 +103,227 @@ def require_compatible(identity: dict[str, Any], target: dict[str, str]) -> None
             )
 
 
-class RootTransport:
-    """Run one fixed shell command through an explicitly configured client."""
+def exact_status_command(manifest: dict[str, Any]) -> str:
+    """Machine checked postconditions for the supported cleanup manifest."""
+    lines = ["set -eu"]
+    for app in manifest["applications"]:
+        app_id = app["id"].replace("'", "''")
+        lines.append(
+            "test \"$(sqlite3 -readonly /opt/dbspace/.pkgmgr_parser.db "
+            + q(f"SELECT COUNT(*)||':'||lower(MIN(app_disable))||':'||lower(MAX(app_disable)) FROM app_info WHERE appid='{app_id}';")
+            + ")\" = '1:true:true'"
+        )
+    for blocker in manifest["condition_blockers"]:
+        path = q(blocker["path"])
+        lines.append(f"test \"$(stat -c '%u:%g:%a:%s' {path})\" = '0:0:644:0'")
+        for unit in blocker["services"]:
+            lines.append(f"test \"$(systemctl show {q(unit)} -p ActiveState --value)\" = inactive")
+            lines.append(f"test \"$(systemctl show {q(unit)} -p ConditionResult --value)\" = no")
+            lines.append(f"test \"$(systemctl show {q(unit)} -p MainPID --value)\" = 0")
+    for unit in manifest["runtime_masks"]:
+        path = q(f"/run/systemd/system/{unit}")
+        lines.append(f"test -L {path} && test \"$(readlink {path})\" = /dev/null")
+        lines.append(f"test \"$(systemctl show {q(unit)} -p LoadState --value)\" = masked")
+        lines.append(f"test \"$(systemctl show {q(unit)} -p ActiveState --value)\" = inactive")
+    lines.append("printf 'debloat postconditions verified\\n'")
+    return "\n".join(lines)
 
-    def __init__(self, argv: list[str], timeout: float):
-        self.argv = argv
-        self.timeout = timeout
 
-    def run(self, command: str) -> str:
-        if "\0" in command:
-            raise DebloatError("remote command contains NUL")
-        try:
-            result = subprocess.run(
-                [*self.argv, command],
-                check=False,
-                capture_output=True,
-                text=True,
-                timeout=self.timeout,
+def baseline_command(manifest: dict[str, Any]) -> str:
+    app_ids = ",".join("'" + app["id"].replace("'", "''") + "'" for app in manifest["applications"])
+    lines = [
+        "set -eu",
+        "printf 'BOOT_ID=%s\\n' \"$(cat /proc/sys/kernel/random/boot_id)\"",
+        "sqlite3 -separator '=' -readonly /opt/dbspace/.pkgmgr_parser.db "
+        + q(f"SELECT 'APP:'||appid,app_disable FROM app_info WHERE appid IN ({app_ids}) ORDER BY appid;"),
+    ]
+    for blocker in manifest["condition_blockers"]:
+        path = q(blocker["path"])
+        lines.append(
+            f"if test -L {path}; then exit 78; "
+            f"elif test -e {path}; then test \"$(stat -c '%u:%g:%a:%s' {path})\" = '0:0:644:0'; "
+            f"printf 'PATH:%s=present\\n' {path}; "
+            f"else printf 'PATH:%s=absent\\n' {path}; fi"
+        )
+    for unit in manifest["runtime_masks"]:
+        path = q(f"/run/systemd/system/{unit}")
+        lines.append(
+            f"if test -L {path}; then exit 78; "
+            f"elif test -e {path}; then exit 78; "
+            f"else printf 'MASK:%s=absent\\n' {path}; fi"
+        )
+    return "\n".join(lines)
+
+
+def parse_baseline(raw: str, manifest: dict[str, Any]) -> dict[str, Any]:
+    result: dict[str, Any] = {"applications": {}, "paths": {}, "masks": {}}
+    for line in raw.splitlines():
+        if line.startswith("BOOT_ID="):
+            result["boot_id"] = line.split("=", 1)[1]
+        elif line.startswith("APP:"):
+            key, value = line[4:].split("=", 1)
+            result["applications"][key] = value.lower()
+        elif line.startswith("PATH:"):
+            key, value = line[5:].split("=", 1)
+            result["paths"][key] = value
+        elif line.startswith("MASK:"):
+            key, value = line[5:].split("=", 1)
+            result["masks"][key] = value
+    return validate_baseline(result, manifest)
+
+
+def validate_baseline(result: dict[str, Any], manifest: dict[str, Any]) -> dict[str, Any]:
+    expected_keys = {"boot_id", "applications", "paths", "masks"}
+    if not isinstance(result, dict) or set(result) != expected_keys:
+        raise DebloatError("baseline output was incomplete or ambiguous")
+    if not all(isinstance(result.get(key), dict) for key in ("applications", "paths", "masks")):
+        raise DebloatError("baseline output was incomplete or ambiguous")
+    try:
+        uuid.UUID(str(result["boot_id"]))
+    except (ValueError, AttributeError):
+        raise DebloatError("baseline output was incomplete or ambiguous") from None
+    expected_apps = {item["id"] for item in manifest["applications"]}
+    expected_paths = {item["path"] for item in manifest["condition_blockers"]}
+    expected_masks = {f"/run/systemd/system/{unit}" for unit in manifest["runtime_masks"]}
+    if (
+        set(result["applications"]) != expected_apps
+        or set(result["paths"]) != expected_paths
+        or set(result["masks"]) != expected_masks
+        or any(value not in ("true", "false") for value in result["applications"].values())
+        or any(value not in ("absent", "present") for value in result["paths"].values())
+        or any(value != "absent" for value in result["masks"].values())
+    ):
+        raise DebloatError("baseline output was incomplete or ambiguous")
+    return result
+
+
+def validate_install_state(
+    state: dict[str, Any], address: str, directory: Path, manifest: dict[str, Any]
+) -> dict[str, Any]:
+    if not isinstance(state, dict) or state.get("schema") != 1 or state.get("tv_address") != address:
+        raise DebloatError("install journal is not bound to this TV")
+    package = state.get("package")
+    stage = state.get("stage")
+    if (
+        not isinstance(package, str)
+        or re.fullmatch(r"archive-root-[0-9a-f]{16}", package) is None
+        or stage != f"/home/owner/share/tmp/sdk_tools/{package}"
+    ):
+        raise DebloatError("install journal has an invalid bootstrap identity")
+    identity = state.get("identity")
+    if not isinstance(identity, dict):
+        raise DebloatError("install journal is missing the target identity")
+    require_compatible(identity, manifest["target"])
+    phase = state.get("phase")
+    allowed = {
+        "baseline_saved",
+        "manifest_applied",
+        "home_commit_dispatched",
+        "failed_during_home_install",
+        "home_overlay_applied",
+        "debloat_verified_current_boot",
+        "rollback_dispatched",
+        "rolled_back_current_boot",
+    }
+    if phase not in allowed and not (
+        isinstance(phase, str) and re.fullmatch(r"failed_during_manifest_step_(?:[1-9]|1[0-3])", phase)
+    ):
+        raise DebloatError("install journal has an unsupported transaction phase")
+    hashes = state.get("asset_hashes")
+    expected_hashes = expected_recovery_asset_hashes(address, directory)
+    if hashes != expected_hashes:
+        raise DebloatError("install journal asset hashes do not match the local recovery material")
+    return state
+
+
+def _baseline_validation_lines(manifest: dict[str, Any], baseline: dict[str, Any]) -> list[str]:
+    lines = ["set -eu"]
+    for app in manifest["applications"]:
+        app_id = app["id"]
+        escaped = app_id.replace("'", "''")
+        expected = baseline["applications"][app_id]
+        query = q(
+            f"SELECT COUNT(*)||':'||lower(MIN(app_disable))||':'||lower(MAX(app_disable)) "
+            f"FROM app_info WHERE appid='{escaped}';"
+        )
+        lines.append(
+            f"value=$(sqlite3 -readonly /opt/dbspace/.pkgmgr_parser.db {query}); "
+            f"case \"$value\" in '1:true:true'|'1:{expected}:{expected}') ;; *) exit 78;; esac"
+        )
+    for blocker in manifest["condition_blockers"]:
+        path = blocker["path"]
+        quoted = q(path)
+        recorded = baseline["paths"][path]
+        if recorded == "absent":
+            lines.append(
+                f"if test -L {quoted}; then exit 78; "
+                f"elif test -e {quoted}; then test \"$(stat -c '%u:%g:%a:%s' {quoted})\" = '0:0:644:0'; fi"
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            raise DebloatError(f"root transport failed: {exc}") from exc
-        if result.returncode:
-            detail = result.stderr.strip() or result.stdout.strip() or "no output"
-            raise DebloatError(f"remote command failed ({result.returncode}): {detail}")
-        return result.stdout
+        else:
+            lines.append(f"test ! -L {quoted} && test \"$(stat -c '%u:%g:%a:%s' {quoted})\" = '0:0:644:0'")
+    for unit in manifest["runtime_masks"]:
+        path = f"/run/systemd/system/{unit}"
+        quoted = q(path)
+        recorded = baseline["masks"][path]
+        if recorded == "absent":
+            lines.append(
+                f"if test -L {quoted}; then test \"$(readlink {quoted})\" = /dev/null; "
+                f"else test ! -e {quoted}; fi"
+            )
+        else:
+            lines.append(f"test -L {quoted} && test \"$(readlink {quoted})\" = /dev/null")
+    return lines
+
+
+def baseline_rollback_preflight_command(manifest: dict[str, Any], baseline: dict[str, Any]) -> str:
+    return "\n".join(_baseline_validation_lines(manifest, baseline) + ["printf 'baseline rollback preflight ok\\n'"])
+
+
+def baseline_rollback_command(manifest: dict[str, Any], baseline: dict[str, Any]) -> str:
+    """Idempotently restore recorded state and verify every postcondition."""
+    lines = _baseline_validation_lines(manifest, baseline)
+    for app in manifest["applications"]:
+        app_id = app["id"]
+        lines.append(app_command(app_id, baseline["applications"][app_id] == "false"))
+    for blocker in manifest["condition_blockers"]:
+        path = q(blocker["path"])
+        if baseline["paths"][blocker["path"]] == "absent":
+            lines.append(f"if test -e {path}; then rm -- {path}; fi")
+    masks_removed = False
+    for unit in manifest["runtime_masks"]:
+        raw = f"/run/systemd/system/{unit}"
+        path = q(raw)
+        if baseline["masks"][raw] == "absent":
+            lines.append(f"if test -L {path}; then rm -- {path}; fi")
+            masks_removed = True
+    if masks_removed:
+        lines.append("systemctl daemon-reload")
+    for app in manifest["applications"]:
+        app_id = app["id"]
+        escaped = app_id.replace("'", "''")
+        expected = baseline["applications"][app_id]
+        lines.append(
+            "test \"$(sqlite3 -readonly /opt/dbspace/.pkgmgr_parser.db "
+            + q(f"SELECT COUNT(*)||':'||lower(MIN(app_disable))||':'||lower(MAX(app_disable)) FROM app_info WHERE appid='{escaped}';")
+            + f")\" = '1:{expected}:{expected}'"
+        )
+    for blocker in manifest["condition_blockers"]:
+        raw = blocker["path"]
+        path = q(raw)
+        lines.append(
+            f"test {'!' if baseline['paths'][raw] == 'absent' else ''} -e {path}"
+            if baseline["paths"][raw] == "absent"
+            else f"test \"$(stat -c '%u:%g:%a:%s' {path})\" = '0:0:644:0'"
+        )
+    for unit in manifest["runtime_masks"]:
+        raw = f"/run/systemd/system/{unit}"
+        path = q(raw)
+        if baseline["masks"][raw] == "absent":
+            lines.append(f"test ! -e {path} && test ! -L {path}")
+        else:
+            lines.append(f"test -L {path} && test \"$(readlink {path})\" = /dev/null")
+    lines.append("printf 'baseline rollback completed\\n'")
+    return "\n".join(lines)
 
 
 def q(value: str) -> str:
@@ -147,7 +354,9 @@ def blocker_apply_command(item: dict[str, Any]) -> str:
     return "\n".join(
         [
             "set -eu",
-            f"if test -e {path}; then",
+            f"if test -L {path}; then",
+            "  exit 78",
+            f"elif test -e {path}; then",
             f"  test \"$(stat -c '%u:%g:%a:%s' {path})\" = '0:0:644:0'",
             "else",
             "  umask 022",
@@ -156,18 +365,8 @@ def blocker_apply_command(item: dict[str, Any]) -> str:
             f"  chmod 0644 {path}",
             "fi",
             f"systemctl stop {services}",
-        ]
-    )
-
-
-def blocker_rollback_command(item: dict[str, Any]) -> str:
-    path = q(item["path"])
-    return "\n".join(
-        [
-            "set -eu",
-            f"test -e {path} || exit 0",
-            f"test \"$(stat -c '%u:%g:%a:%s' {path})\" = '0:0:644:0'",
-            f"rm -- {path}",
+            f"for unit in {services}; do systemctl start \"$unit\" >/dev/null 2>&1 || true; done",
+            f"systemctl stop {services}",
         ]
     )
 
@@ -192,22 +391,6 @@ def masks_apply_command(units: list[str]) -> str:
     return "\n".join(lines)
 
 
-def masks_rollback_command(units: list[str]) -> str:
-    lines = ["set -eu"]
-    for unit in units:
-        mask_q = q(f"/run/systemd/system/{unit}")
-        lines.extend(
-            [
-                f"if test -L {mask_q}; then",
-                f"  test \"$(readlink {mask_q})\" = /dev/null",
-                f"  rm -- {mask_q}",
-                f"else test ! -e {mask_q}; fi",
-            ]
-        )
-    lines.append("systemctl daemon-reload")
-    return "\n".join(lines)
-
-
 def apply_plan(manifest: dict[str, Any]) -> list[tuple[str, str]]:
     steps: list[tuple[str, str]] = []
     for app in manifest["applications"]:
@@ -215,17 +398,6 @@ def apply_plan(manifest: dict[str, Any]) -> list[tuple[str, str]]:
     for blocker in manifest["condition_blockers"]:
         steps.append((f"install condition blocker {blocker['path']}", blocker_apply_command(blocker)))
     steps.append(("mask Remote PC units for this boot", masks_apply_command(manifest["runtime_masks"])))
-    return steps
-
-
-def rollback_plan(manifest: dict[str, Any]) -> list[tuple[str, str]]:
-    steps: list[tuple[str, str]] = [
-        ("remove verified Remote PC runtime masks", masks_rollback_command(manifest["runtime_masks"]))
-    ]
-    for blocker in reversed(manifest["condition_blockers"]):
-        steps.append((f"remove verified condition blocker {blocker['path']}", blocker_rollback_command(blocker)))
-    for app in reversed(manifest["applications"]):
-        steps.append((f"enable {app['name']} ({app['id']})", app_command(app["id"], True)))
     return steps
 
 
@@ -255,41 +427,168 @@ def status_command(manifest: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def print_plan(kind: str, manifest: dict[str, Any]) -> None:
-    plan = apply_plan(manifest) if kind == "apply" else rollback_plan(manifest)
-    print(f"DRY RUN: {kind} would perform {len(plan)} remote steps after compatibility checks:")
-    for number, (description, _) in enumerate(plan, 1):
-        print(f"  {number:2}. {description}")
-    print(f"Run `{kind} --execute` only after reviewing this plan and manifest.json.")
+def install_plan(manifest: dict[str, Any]) -> None:
+    print("DRY RUN: install will:")
+    print("  1. Require the exact model, firmware, Tizen 9.0, ARMv7 and SDB identity.")
+    print("  2. Generate a fresh per-TV client/server certificate set on this computer.")
+    print("  3. Use the tested SDB filename injection and signed archive primitive once.")
+    print("  4. Start a pinned mutual-TLS root service for the current boot.")
+    for number, (description, _) in enumerate(apply_plan(manifest), 5):
+        print(f" {number:2}. {description}")
+    print("  *. Read, hash-check and locally patch this TV's own Home assemblies.")
+    print("  *. Replace the banner and hide the verified sponsored/recommendation rows.")
+    print("  --apply is required before any TV state is changed.")
 
 
-def execute_change(
-    kind: str,
-    config: dict[str, Any],
-    manifest: dict[str, Any],
-    identity_fetcher: Callable[[str, float], dict[str, Any]] = fetch_identity,
-) -> None:
-    target = manifest["target"]
-    identity = identity_fetcher(config["tv_address"], float(config.get("timeout_seconds", 30)))
-    require_compatible(identity, target)
-    transport = RootTransport(config["root_command"], float(config.get("timeout_seconds", 30)))
-    print(transport.run(preflight_command(target)).strip())
-    plan = apply_plan(manifest) if kind == "apply" else rollback_plan(manifest)
+def execute_install(tv_address: str, state_root: Path | None, manifest: dict[str, Any]) -> None:
+    address = private_ipv4(tv_address)
+    identity = fetch_identity(address, 10)
+    require_compatible(identity, manifest["target"])
+    home_dotnet = home_preflight_host()
+    # Repeat the independent SDB gate before any credential or TV mutation.
+    sdb_preflight(address, manifest["target"])
+    directory = state_directory(address, state_root)
+    baseline_path = directory / "baseline.json"
+    if baseline_path.exists():
+        raise DebloatError(
+            "an immutable install baseline already exists; use recover-root, status, or guarded rollback instead of reinstalling"
+        )
+    transport, directory = bootstrap_current_boot(address, manifest["target"], state_root, timeout=45)
+    proof = transport.run(preflight_command(manifest["target"]))
+    if "root preflight ok" not in proof:
+        raise DebloatError("root transport returned an unexpected preflight result")
+    baseline_raw = transport.run(baseline_command(manifest))
+    baseline = parse_baseline(baseline_raw, manifest)
+    write_private_json_exclusive(baseline_path, baseline)
+    state_path = directory / "install-state.json"
+    state = json.loads((directory / "bootstrap-state.json").read_text(encoding="utf-8"))
+    state["phase"] = "baseline_saved"
+    state["identity"] = identity
+    write_private_json(state_path, state)
+    plan = apply_plan(manifest)
     for number, (description, command) in enumerate(plan, 1):
         print(f"[{number}/{len(plan)}] {description}")
-        transport.run(command)
-    print(f"{kind} completed; run `frame-debloat status` to inspect the resulting state.")
+        try:
+            transport.run(command)
+        except BaseException:
+            state["phase"] = f"failed_during_manifest_step_{number}"
+            write_private_json(state_path, state)
+            raise
+    state["phase"] = "manifest_applied"
+    write_private_json(state_path, state)
+    print("[Home] patching this TV's exact assemblies and installing reversible overlays")
+    state["phase"] = "home_commit_dispatched"
+    state["home_overlay"] = "unknown"
+    write_private_json(state_path, state)
+    try:
+        install_home(transport, directory, home_dotnet)
+    except BaseException:
+        state["phase"] = "failed_during_home_install"
+        write_private_json(state_path, state)
+        raise
+    state["phase"] = "home_overlay_applied"
+    state["home_overlay"] = True
+    write_private_json(state_path, state)
+    verified = transport.run(exact_status_command(manifest))
+    if "debloat postconditions verified" not in verified:
+        raise DebloatError("cleanup finished but its postconditions were not verified")
+    state["phase"] = "debloat_verified_current_boot"
+    write_private_json(state_path, state)
+    print("Root and debloat postconditions verified for the current boot.")
+    print(f"Private recovery state: {directory}")
+    print("Reboot persistence is not installed by this release.")
+
+
+def execute_root_recovery(tv_address: str, state_root: Path | None, manifest: dict[str, Any]) -> None:
+    address = private_ipv4(tv_address)
+    identity = fetch_identity(address, 10)
+    require_compatible(identity, manifest["target"])
+    directory = state_directory(address, state_root)
+    try:
+        baseline = json.loads((directory / "baseline.json").read_text(encoding="utf-8"))
+        state = json.loads((directory / "install-state.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise DebloatError(f"cannot read the local recovery transaction: {exc}") from exc
+    validate_baseline(baseline, manifest)
+    validate_install_state(state, address, directory, manifest)
+    sdb_preflight(address, manifest["target"])
+    transport, recovered_directory = bootstrap_current_boot(
+        address, manifest["target"], state_root, timeout=45
+    )
+    if recovered_directory != directory:
+        raise DebloatError("root recovery returned an unexpected state directory")
+    proof = transport.run(preflight_command(manifest["target"]))
+    if "root preflight ok" not in proof:
+        raise DebloatError("root recovery returned an unexpected preflight result")
+    print("Pinned current-boot root recovered; the original install journal was preserved.")
+
+
+def local_tls_transport(tv_address: str, state_root: Path | None, timeout: float = 30) -> tuple[TlsRootTransport, Path]:
+    address = private_ipv4(tv_address)
+    directory = state_directory(address, state_root)
+    tls = directory / "tls"
+    if not tls.is_dir():
+        raise DebloatError(f"no local credentials for {address}")
+    return TlsRootTransport(address, tls, timeout=timeout), directory
+
+
+def execute_local_rollback(tv_address: str, state_root: Path | None, manifest: dict[str, Any]) -> None:
+    address = private_ipv4(tv_address)
+    identity = fetch_identity(address, 10)
+    require_compatible(identity, manifest["target"])
+    transport, directory = local_tls_transport(address, state_root)
+    baseline_path = directory / "baseline.json"
+    try:
+        baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise DebloatError(f"cannot read rollback baseline: {exc}") from exc
+    state_path = directory / "install-state.json"
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise DebloatError(f"cannot read install state: {exc}") from exc
+    validate_baseline(baseline, manifest)
+    validate_install_state(state, address, directory, manifest)
+    rollback_preflight = baseline_rollback_preflight_command(manifest, baseline)
+    preflight_output = transport.run(rollback_preflight)
+    if "baseline rollback preflight ok" not in preflight_output:
+        raise DebloatError("rollback preflight returned an unexpected result")
+    cleanup_home_stage(transport, directory)
+    home_state = inspect_home(transport)
+    state["phase"] = "rollback_dispatched"
+    write_private_json(state_path, state)
+    if state.get("home_overlay") in (True, "unknown") or home_state == "managed":
+        rollback_home(transport)
+    output = transport.run(baseline_rollback_command(manifest, baseline))
+    if "baseline rollback completed" not in output:
+        raise DebloatError("rollback returned an unexpected result")
+    state["phase"] = "rolled_back_current_boot"
+    state["home_overlay"] = False
+    write_private_json(state_path, state)
+    print("Recorded application, blocker and runtime-mask state restored.")
+    print("The current-boot root service remains available for recovery.")
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=Path("config.json"))
     sub = parser.add_subparsers(dest="action", required=True)
-    sub.add_parser("identify", help="read public model and firmware metadata")
-    sub.add_parser("status", help="read the selected application and service states")
-    for action in ("apply", "rollback"):
-        child = sub.add_parser(action, help=f"plan or execute {action}")
-        child.add_argument("--execute", action="store_true", help=f"perform the {action}")
+    identify = sub.add_parser("identify", help="read public model and firmware metadata")
+    identify.add_argument("--tv", required=True, help="one literal private IPv4 address")
+    status = sub.add_parser("status", help="read the selected application and service states")
+    status.add_argument("--tv", required=True, help="use locally generated mTLS credentials for this private IPv4")
+    status.add_argument("--state-root", type=Path)
+    install = sub.add_parser("install", help="bootstrap root and apply the exact cleanup manifest")
+    install.add_argument("--tv", required=True, help="one literal private IPv4 address")
+    install.add_argument("--state-root", type=Path, help="private local state parent directory")
+    install.add_argument("--apply", action="store_true", help="perform the root bootstrap and cleanup")
+    recover = sub.add_parser("recover-root", help="restore current-boot root without changing debloat state")
+    recover.add_argument("--tv", required=True, help="one literal private IPv4 address")
+    recover.add_argument("--state-root", type=Path)
+    recover.add_argument("--apply", action="store_true", help="perform the root recovery")
+    rollback = sub.add_parser("rollback", help="restore the immutable baseline recorded by install")
+    rollback.add_argument("--tv", required=True, help="one literal private IPv4 address")
+    rollback.add_argument("--state-root", type=Path)
+    rollback.add_argument("--execute", action="store_true", help="perform the guarded rollback")
     return parser
 
 
@@ -297,22 +596,31 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        config = load_config(args.config)
         manifest = load_manifest()
-        if args.action == "identify":
-            print(json.dumps(fetch_identity(config["tv_address"], config["timeout_seconds"]), indent=2))
-        elif args.action in ("apply", "rollback") and not args.execute:
-            print_plan(args.action, manifest)
-        elif args.action in ("apply", "rollback"):
-            execute_change(args.action, config, manifest)
+        if args.action == "install" and not args.apply:
+            install_plan(manifest)
+        elif args.action == "install":
+            execute_install(args.tv, args.state_root, manifest)
+        elif args.action == "recover-root" and not args.apply:
+            print("DRY RUN: recover-root will re-establish pinned root without changing the install baseline.")
+        elif args.action == "recover-root":
+            execute_root_recovery(args.tv, args.state_root, manifest)
+        elif args.action == "rollback" and not args.execute:
+            print("DRY RUN: rollback will validate every tracked object, then restore the recorded baseline.")
+        elif args.action == "rollback":
+            execute_local_rollback(args.tv, args.state_root, manifest)
         elif args.action == "status":
-            identity = fetch_identity(config["tv_address"], config["timeout_seconds"])
+            address = private_ipv4(args.tv)
+            identity = fetch_identity(address, 10)
             require_compatible(identity, manifest["target"])
-            transport = RootTransport(config["root_command"], config["timeout_seconds"])
+            transport, _ = local_tls_transport(address, args.state_root)
             transport.run(preflight_command(manifest["target"]))
             print(transport.run(status_command(manifest)), end="")
+        if args.action == "identify":
+            address = private_ipv4(args.tv)
+            print(json.dumps(fetch_identity(address, 10), indent=2))
         return 0
-    except DebloatError as exc:
+    except (DebloatError, BootstrapError, HomeError, TransportError, OSError, TimeoutError) as exc:
         print(f"frame-debloat: {exc}", file=sys.stderr)
         return 1
 

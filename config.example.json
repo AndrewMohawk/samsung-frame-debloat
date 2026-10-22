@@ -1,9 +1,0 @@
-{
-  "tv_address": "192.0.2.10",
-  "root_command": [
-    "python3",
-    "/absolute/path/to/your/pinned-root-client.py",
-    "--command"
-  ],
-  "timeout_seconds": 30
-}

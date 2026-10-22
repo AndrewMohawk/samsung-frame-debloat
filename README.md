@@ -1,117 +1,128 @@
 # Samsung Frame Debloat
 
-A small, conservative tool for disabling the advertising, analytics, Samsung TV Plus, and Remote PC components observed on one 2025 Samsung Frame.
+An experimental, dry-run-first installer for the exact 2025 Samsung Frame that we tested. It verifies the television, uses the Tizen 9 SDB filename-injection and signed-archive path to obtain root for the current boot, creates fresh per-TV mutual-TLS credentials, and applies the same advertising, analytics, TV Plus, Remote PC, and Home cleanup used on the research TV.
 
-## Compatibility
+**This repository is private while the installer is being prepared for a second-device test.** The research TV proved each underlying stage, but this newly combined installer has not yet been run from stock state on a second television.
 
-This release supports exactly one tested target:
+## Exact compatibility gate
 
-| | Verified value |
+Every modifying run requires all of these values:
+
+| Field | Required value |
 | --- | --- |
 | Model | `QN55LS03FAFXZA` |
 | Firmware | `T-PTMFAKUC-0090-1301.0` |
 | Operating system | Tizen 9.0 |
-| Architecture | ARMv7 (`armv7l`) |
+| Architecture | `armv7l` |
+| SDB identity | `device::QN55LS03FAFXZA::0` |
+| Root context | `System::Privileged` |
 
-The tool reads the TV's public AirPlay and Samsung API identity, requires every value above to match, and then verifies that the configured command transport reaches UID 0 in the `System::Privileged` security context. A mismatch stops before a change is made.
+Other sizes, model years, regions, and firmware revisions are unsupported. The installer refuses a hostname, public address, identity mismatch, unknown Home assembly, occupied root port, incomplete credential set, or failed postcondition.
 
-Other sizes, model years, regions, and firmware revisions are unsupported even if their menus look identical. Please open an issue with read-only evidence instead of removing the gate.
+## What it does
 
-## What it changes
+The complete service and package change list is in [`manifest.json`](manifest.json):
 
-`manifest.json` is the complete change list. It contains:
+- Disables nine selected Samsung advertising, analytics, ACR, TV Plus, Remote PC, and Workspace application IDs without uninstalling them.
+- Installs three exact condition blockers for four advertising and TV Plus services.
+- Masks the Remote PC service and D-Bus trigger for the current boot.
+- Reads the exact stock `CompHome.dll` and `CompTerra.dll` from the owner's TV, verifies their firmware hashes, and patches them locally. Samsung assemblies are never shipped in this repository.
+- Replaces the large Home advertising banner with the included landscape image.
+- Keeps the app launcher and Continue Playing row while hiding the verified TV Plus Recommendation and Top Picks rows.
+- Moves the exact verified `CompTerra.ni.dll` to a managed backup because that native image otherwise bypasses the patched row filter.
+- Saves the original app, blocker, and mask state for guarded rollback.
 
-- Nine global application-disable flags for Samsung Analytics, ACR, advertising, targeted advertising, TV Plus, Remote PC, PC on Screen, and Workspace.
-- Three empty condition files which stop four independently launched advertising and TV Plus services.
-- Two `/run/systemd/system` masks which stop Remote PC and its D-Bus trigger for the current boot.
+Art Mode, SmartThings, the Samsung Store, normal streaming apps, the launcher, and Continue Playing are not selected for removal.
 
-Packages are not uninstalled, system partitions are not rewritten, and Art Mode, SmartThings, the Samsung Store, the ordinary launcher, and streaming apps are not selected by the manifest.
+The UI filter changes what Home renders. It does not prove that Home stopped requesting the underlying recommendation payload. Security reporting, emergency logging, and ordinary system logs are not disabled because the research did not establish that they were advertising or tracking components.
 
-The Remote PC masks live under `/run`, so they must be recreated after every boot. The original TV's owner boot helper does that; this repository does not install a persistence mechanism.
+## Before running it
 
-## What it does not include
+You need:
 
-This repository contains no Samsung binaries, modified Home assemblies, device certificates, private keys, LAN addresses, TV databases, diagnostic logs, or saved state from the original television.
+- The exact television and firmware shown above on a private network you control.
+- Python 3.10 or newer.
+- A .NET 8 or newer desktop runtime for the local Home patcher.
+- Developer Mode enabled on the TV, with the Host PC IP set to this computer's private IPv4 address, followed by a full TV restart.
+- Physical access to the TV settings in case Developer Mode needs to be restored.
 
-The original Home result also replaced the large banner and filtered two recommendation rows by patching exact Samsung assemblies and moving an exact native image. Those files cannot be redistributed, and that patch has not been generalized safely. This release therefore handles the reversible package and service cleanup. It does not promise to remove every visible Home promotion.
+Do not forward SDB port 26101 or root port 26446 through a router.
 
-Privacy choices are also left to Samsung's UI. On the tested TV they were under **Settings → General & Privacy → Terms & Privacy → Privacy Choices**. The owner enabled **Do Not Sell or Share My Personal Information** and withdrew the optional Viewing Information, Interest-Based Advertising, and Art Store agreements. Menu wording can vary by region.
+## Simple run
 
-The Samsung TV Plus launcher icon was removed with its ordinary long-press menu. That UI action is not automated here; disabling its two app IDs and services does not itself prove that the launcher tile has disappeared.
-
-## Requirements
-
-- Python 3.10 or newer on your computer.
-- The exact compatible TV above, on a private network you control.
-- An already working root command client which accepts one shell command as its final argument, returns the remote exit status, and authenticates the TV.
-
-The root transport is deliberately external. The tested TV used a pinned mutual-TLS client, but its certificates, address restrictions, and boot material are unique to its owner. See [docs/ROOT.md](docs/ROOT.md) for what was proved and what remains unreleased.
-
-## Setup
-
-Clone the repository, then copy the sample config:
-
-```sh
-cp config.example.json config.json
-```
-
-Edit `config.json`. `root_command` is an argument array; the tool appends one remote shell command as the final argument. For a client with a `--command` option it looks like this:
-
-```json
-{
-  "tv_address": "192.0.2.10",
-  "root_command": ["python3", "/absolute/path/root-client.py", "--command"],
-  "timeout_seconds": 30
-}
-```
-
-Keep the client certificate and key outside this repository. Make sure the command client is pinned to the same TV named by `tv_address`.
-
-Run from the repository without installing:
+Create an isolated Python environment and install the local package:
 
 ```sh
-python3 -m frame_debloat --config config.json identify
-python3 -m frame_debloat --config config.json status
+python3 -m venv .venv
+.venv/bin/python -m pip install .
 ```
 
-## Apply
-
-`apply` is a dry run unless `--execute` is present:
+The simple script is a dry run by default and makes no network connection:
 
 ```sh
-python3 -m frame_debloat --config config.json apply
+.venv/bin/python debloat.py --tv 192.168.1.50
 ```
 
-Review the printed steps and `manifest.json`. Then explicitly execute them:
+After reviewing the plan and [`docs/SAFETY.md`](docs/SAFETY.md), run the installer explicitly:
 
 ```sh
-python3 -m frame_debloat --config config.json apply --execute
-python3 -m frame_debloat --config config.json status
+.venv/bin/python debloat.py --tv 192.168.1.50 --apply
 ```
 
-If a remote step fails, the tool stops. Earlier successful steps may remain applied; run `status` before retrying or rolling back.
+The modifying run:
 
-## Roll back
+1. Reads the public model and firmware endpoints.
+2. Verifies the exact SDB banner, Tizen version, and architecture.
+3. Generates a fresh server and client certificate set under `~/.local/share/samsung-frame-debloat/TV_IP/`.
+4. Uploads a checksum-pinned managed helper and a one-use signed root action.
+5. Starts an mTLS root service on TCP 26446 and pins its server certificate.
+6. Captures the cleanup baseline.
+7. Applies and verifies the manifest.
+8. Installs the Home overlay and verifies its hashes, mounts, and native-image state.
 
-Rollback is also a dry run by default:
+The client private key remains on the owner's computer. The server key is placed only on that TV. A client without the generated certificate is rejected. After the technical checks pass, visually confirm the banner, launcher, Continue Playing, remote navigation, Art Mode, and SmartThings.
+
+## Status and rollback
+
+While the current-boot root service is available:
 
 ```sh
-python3 -m frame_debloat --config config.json rollback
-python3 -m frame_debloat --config config.json rollback --execute
+.venv/bin/frame-debloat status --tv 192.168.1.50
+.venv/bin/frame-debloat rollback --tv 192.168.1.50
+.venv/bin/frame-debloat rollback --tv 192.168.1.50 --execute
 ```
 
-Rollback removes a condition file only when it is still an empty, root-owned mode-0644 file, and removes a runtime mask only when it is still a symlink to `/dev/null`. It then re-enables the nine applications. It does not automatically start every restored service; normal activation or the next boot can do that.
+If the TV has rebooted and the current-boot root listener is gone, recover only
+the pinned root transport first, then run status or rollback. This preserves the
+original install journal and immutable baseline:
+
+```sh
+.venv/bin/frame-debloat recover-root --tv 192.168.1.50
+.venv/bin/frame-debloat recover-root --tv 192.168.1.50 --apply
+```
+
+Rollback first verifies all tracked objects. It then removes the Home overlays, restores the verified native image, restores each application's recorded enabled or disabled state, removes only blockers and masks created by this transaction, and leaves root available for recovery.
+
+## Current limitation: reboot persistence
+
+This release establishes root and the Home overlays for the **current boot**. The application disable flags, condition blockers, managed Home payload, and native-image backup are persistent, but the runtime masks, bind mounts, and mTLS root service disappear at reboot. `recover-root` restores authenticated access so the guarded rollback can also recognize and restore that rebooted Home state.
+
+The research TV has an owner-user boot helper that successfully restored root and Home across earlier physical power cycles. A later SMACK-label correction passed a same-boot replay but has not had another changed-boot-ID test. That device-specific boot helper is therefore not enabled by this first public installer. The next release gate is a clean second-device install followed by a physical reboot, rollback, interrupted-install recovery, and full uninstall.
+
+## Privacy choices still use Samsung's UI
+
+On the tested TV these were under **Settings → General & Privacy → Terms & Privacy → Privacy Choices**. The owner enabled **Do Not Sell or Share My Personal Information** and withdrew the optional Viewing Information, Interest-Based Advertising, and Art Store agreements. Menu names can vary by region, so the installer does not click these consent choices automatically.
+
+The Samsung TV Plus launcher icon was removed through its normal long-press menu. This script disables its selected apps and services but does not automate that UI action.
 
 ## Tests
 
-The test suite is offline and does not contact a television:
+All automated tests are offline:
 
 ```sh
-python3 -m unittest discover -s tests -v
+PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-## Evidence boundary
+The suite covers the exact target manifest, dry-run behavior, private-address gate, packaged asset hashes, certificate permissions and pinning, filename bound, the generated TLS shell and client end to end on localhost, shell syntax, postconditions, and two-pass baseline rollback.
 
-On the original TV, the post-cleanup capture showed all nine selected apps disabled, four gated services inactive with failed conditions, both Remote PC units masked and inactive, and no matching processes. Art Mode and SmartThings still worked. Home felt faster, but the available before/after measurements were taken at different boot ages and do not establish a performance percentage.
-
-Read [docs/SAFETY.md](docs/SAFETY.md) before using the execute flag.
+See [`docs/ROOT.md`](docs/ROOT.md) for the root chain and [`docs/SAFETY.md`](docs/SAFETY.md) for the failure and recovery boundaries.
