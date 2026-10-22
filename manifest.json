@@ -1,0 +1,39 @@
+{
+  "schema": 1,
+  "target": {
+    "model": "QN55LS03FAFXZA",
+    "firmware": "T-PTMFAKUC-0090-1301.0",
+    "operating_system": "Tizen 9.0",
+    "architecture": "armv7l",
+    "security_context": "System::Privileged"
+  },
+  "applications": [
+    {"name": "Samsung Analytics", "id": "com.samsung.tizen.samsung-analytics"},
+    {"name": "Automatic content recognition", "id": "com.samsung.tv.acr"},
+    {"name": "Advertising agent", "id": "com.samsung.tv.adagent-service"},
+    {"name": "Targeted advertising", "id": "com.samsung.tv.targeted-ad-service"},
+    {"name": "Samsung TV Plus BMS", "id": "org.tizen.bms-service"},
+    {"name": "Samsung TV Plus daemon", "id": "com.samsung.tv.slive-daemon"},
+    {"name": "Remote PC", "id": "org.tizen.remotepc"},
+    {"name": "PC on Screen", "id": "com.samsung.tv.coba.pconscreen"},
+    {"name": "Workspace plugin", "id": "com.samsung.tv.workspace-plugin"}
+  ],
+  "condition_blockers": [
+    {
+      "path": "/opt/usr/share/systemd/system/pisa-service",
+      "services": ["adagent-service.service", "pisa-service.service"]
+    },
+    {
+      "path": "/opt/usr/share/systemd/system/bms",
+      "services": ["bms.service"]
+    },
+    {
+      "path": "/opt/usr/share/systemd/system/slive-provider-daemon",
+      "services": ["slive-provider-daemon.service"]
+    }
+  ],
+  "runtime_masks": [
+    "org.tizen.remotepc.service",
+    "org.tizen.remotepc.busname"
+  ]
+}
