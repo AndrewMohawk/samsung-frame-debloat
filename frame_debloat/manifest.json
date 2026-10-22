@@ -1,14 +1,15 @@
 {
-  "schema": 2,
-  "target": {
+  "schema": 3,
+  "tested_reference": {
     "model": "QN55LS03FAFXZA",
-    "firmware": "T-PTMFAKUC-0090-1301.0",
+    "firmware": "T-PTMFAKUC-0090-1301.0"
+  },
+  "target": {
     "operating_system": "Tizen 9.0",
     "architecture": "armv7l",
     "security_context": "System::Privileged"
   },
   "bootstrap": {
-    "sdb_banner": "device::QN55LS03FAFXZA::0",
     "root_port": 26446,
     "archive_root_sha256": "7a86d3fa7d87d96a546b8089c6737ae7a3d371c26bec408cb6ea6dbbb640c078",
     "runtime_config_sha256": "1c8ca1264f44c242a3b903efab9b75f578e051a7c71f67c8d1449bd26afd1361"

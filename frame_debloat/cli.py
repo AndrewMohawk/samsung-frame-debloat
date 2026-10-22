@@ -1,4 +1,4 @@
-"""Dry-run-first controls for the one verified 2025 Samsung Frame target."""
+"""Dry-run-first controls for capability-compatible Tizen 9 Samsung TVs."""
 
 from __future__ import annotations
 
@@ -35,7 +35,8 @@ from .home import (
     HomeError,
     cleanup_home_stage,
     inspect_home,
-    install_home,
+    install_prepared_home,
+    prepare_home,
     preflight_host as home_preflight_host,
     rollback_home,
 )
@@ -118,12 +119,30 @@ def fetch_identity(address: str, timeout: float) -> dict[str, Any]:
     }
 
 
-def require_compatible(identity: dict[str, Any], target: dict[str, str]) -> None:
+def require_runtime_compatible(identity: dict[str, Any], target: dict[str, str]) -> None:
     for key in ("model", "firmware", "operating_system"):
-        if identity.get(key) != target[key]:
+        value = identity.get(key)
+        limit = 64 if key == "model" else 128
+        if (
+            not isinstance(value, str)
+            or not value.strip()
+            or len(value) > limit
+            or any(ord(character) < 0x20 or ord(character) == 0x7F for character in value)
+        ):
+            raise DebloatError(f"TV identity is missing {key}")
+    if identity["operating_system"] != target["operating_system"]:
+        raise DebloatError(
+            "compatibility check failed for operating_system: "
+            f"expected {target['operating_system']!r}, got {identity['operating_system']!r}"
+        )
+
+
+def require_same_device(live: dict[str, Any], recorded: dict[str, Any]) -> None:
+    for key in ("model", "firmware", "operating_system"):
+        if live.get(key) != recorded.get(key):
             raise DebloatError(
-                f"compatibility check failed for {key}: "
-                f"expected {target[key]!r}, got {identity.get(key)!r}"
+                f"live TV identity changed since installation for {key}: "
+                f"recorded {recorded.get(key)!r}, got {live.get(key)!r}"
             )
 
 
@@ -237,10 +256,12 @@ def validate_install_state(
     identity = state.get("identity")
     if not isinstance(identity, dict):
         raise DebloatError("install journal is missing the target identity")
-    require_compatible(identity, manifest["target"])
+    require_runtime_compatible(identity, manifest["target"])
     phase = state.get("phase")
     allowed = {
         "baseline_saved",
+        "home_prepared",
+        "failed_during_home_prepare",
         "manifest_applied",
         "home_commit_dispatched",
         "failed_during_home_install",
@@ -502,13 +523,13 @@ def status_command(manifest: dict[str, Any]) -> str:
 
 def install_plan(manifest: dict[str, Any]) -> None:
     print("DRY RUN: install will:")
-    print("  1. Require the exact model, firmware, Tizen 9.0, ARMv7 and SDB identity.")
+    print("  1. Require Tizen 9.0, ARMv7 and an SDB model matching the public TV identity.")
     print("  2. Generate a fresh per-TV client/server certificate set on this computer.")
     print("  3. Use the tested SDB filename injection and signed archive primitive once.")
     print("  4. Start a pinned mutual-TLS root service for the current boot.")
-    for number, (description, _) in enumerate(apply_plan(manifest), 5):
+    print("  5. Read, hash-check and locally patch this TV's recognized Home assemblies.")
+    for number, (description, _) in enumerate(apply_plan(manifest), 6):
         print(f" {number:2}. {description}")
-    print("  *. Read, hash-check and locally patch this TV's own Home assemblies.")
     print("  *. Replace the banner and hide the verified sponsored/recommendation rows.")
     print("  --apply is required before any TV state is changed.")
 
@@ -516,17 +537,19 @@ def install_plan(manifest: dict[str, Any]) -> None:
 def execute_install(tv_address: str, state_root: Path | None, manifest: dict[str, Any]) -> None:
     address = private_ipv4(tv_address)
     identity = fetch_identity(address, 10)
-    require_compatible(identity, manifest["target"])
+    require_runtime_compatible(identity, manifest["target"])
     home_dotnet = home_preflight_host()
     # Repeat the independent SDB gate before any credential or TV mutation.
-    sdb_preflight(address, manifest["target"])
+    sdb_preflight(address, manifest["target"], identity["model"])
     directory = state_directory(address, state_root)
     baseline_path = directory / "baseline.json"
     if baseline_path.exists():
         raise DebloatError(
             "an immutable install baseline already exists; use recover-root, status, or guarded rollback instead of reinstalling"
         )
-    transport, directory = bootstrap_current_boot(address, manifest["target"], state_root, timeout=45)
+    transport, directory = bootstrap_current_boot(
+        address, manifest["target"], identity["model"], state_root, timeout=45
+    )
     proof = transport.run(preflight_command(manifest["target"]))
     if "root preflight ok" not in proof:
         raise DebloatError("root transport returned an unexpected preflight result")
@@ -537,6 +560,15 @@ def execute_install(tv_address: str, state_root: Path | None, manifest: dict[str
     state = json.loads((directory / "bootstrap-state.json").read_text(encoding="utf-8"))
     state["phase"] = "baseline_saved"
     state["identity"] = identity
+    write_private_json(state_path, state)
+    print("[Home] validating and patching this TV's recognized Home assemblies locally")
+    try:
+        prepare_home(transport, directory, home_dotnet)
+    except BaseException:
+        state["phase"] = "failed_during_home_prepare"
+        write_private_json(state_path, state)
+        raise
+    state["phase"] = "home_prepared"
     write_private_json(state_path, state)
     plan = apply_plan(manifest)
     for number, (description, command) in enumerate(plan, 1):
@@ -549,12 +581,12 @@ def execute_install(tv_address: str, state_root: Path | None, manifest: dict[str
             raise
     state["phase"] = "manifest_applied"
     write_private_json(state_path, state)
-    print("[Home] patching this TV's exact assemblies and installing reversible overlays")
+    print("[Home] installing the prepared reversible overlays")
     state["phase"] = "home_commit_dispatched"
     state["home_overlay"] = "unknown"
     write_private_json(state_path, state)
     try:
-        install_home(transport, directory, home_dotnet)
+        install_prepared_home(transport, directory)
     except BaseException:
         state["phase"] = "failed_during_home_install"
         write_private_json(state_path, state)
@@ -585,10 +617,11 @@ def execute_root_recovery(tv_address: str, state_root: Path | None, manifest: di
     if state["phase"].startswith("uninstall_") or state["phase"] == "uninstalled_verified":
         raise DebloatError("recover-root is unavailable during or after root uninstall")
     identity = fetch_identity(address, 10)
-    require_compatible(identity, manifest["target"])
-    sdb_preflight(address, manifest["target"])
+    require_runtime_compatible(identity, manifest["target"])
+    require_same_device(identity, state["identity"])
+    sdb_preflight(address, manifest["target"], identity["model"])
     transport, recovered_directory = bootstrap_current_boot(
-        address, manifest["target"], state_root, timeout=45
+        address, manifest["target"], identity["model"], state_root, timeout=45
     )
     if recovered_directory != directory:
         raise DebloatError("root recovery returned an unexpected state directory")
@@ -625,7 +658,8 @@ def execute_local_rollback(tv_address: str, state_root: Path | None, manifest: d
     if state["phase"].startswith("uninstall_") or state["phase"] == "uninstalled_verified":
         raise DebloatError("rollback is unavailable during or after root uninstall")
     identity = fetch_identity(address, 10)
-    require_compatible(identity, manifest["target"])
+    require_runtime_compatible(identity, manifest["target"])
+    require_same_device(identity, state["identity"])
     transport, transport_directory = local_tls_transport(address, state_root)
     if transport_directory != directory:
         raise DebloatError("rollback transport returned an unexpected state directory")
@@ -845,7 +879,9 @@ def execute_full_uninstall(tv_address: str, state_root: Path | None, manifest: d
     token = state.get("uninstall_token")
     if state["phase"] in {"uninstall_dispatching", "uninstall_armed"}:
         try:
-            receipt = wait_uninstall_receipt(address, token, timeout=50)
+            receipt = wait_uninstall_receipt(
+                address, token, state["identity"]["model"], timeout=50
+            )
         except ReceiptIntegrityError:
             raise
         except BootstrapError:
@@ -860,7 +896,8 @@ def execute_full_uninstall(tv_address: str, state_root: Path | None, manifest: d
             return
 
     identity = fetch_identity(address, 10)
-    require_compatible(identity, manifest["target"])
+    require_runtime_compatible(identity, manifest["target"])
+    require_same_device(identity, state["identity"])
     transport, transport_directory = local_tls_transport(address, state_root)
     if transport_directory != directory:
         raise DebloatError("root transport returned an unexpected state directory")
@@ -873,9 +910,9 @@ def execute_full_uninstall(tv_address: str, state_root: Path | None, manifest: d
             "uninstall_failed_recoverable",
         }:
             raise
-        sdb_preflight(address, manifest["target"])
+        sdb_preflight(address, manifest["target"], identity["model"])
         transport, recovered_directory = bootstrap_current_boot(
-            address, manifest["target"], state_root, timeout=45
+            address, manifest["target"], identity["model"], state_root, timeout=45
         )
         if recovered_directory != directory:
             raise DebloatError("uninstall recovery returned an unexpected state directory")
@@ -911,7 +948,9 @@ def execute_full_uninstall(tv_address: str, state_root: Path | None, manifest: d
     arm_root_uninstall(transport, address, directory, token)
     state["phase"] = "uninstall_armed"
     write_private_json(state_path, state)
-    receipt = wait_uninstall_receipt(address, token, timeout=45)
+    receipt = wait_uninstall_receipt(
+        address, token, state["identity"]["model"], timeout=45
+    )
     if receipt.get("status") == "failure":
         _record_failed_uninstall(receipt, token, state, state_path, directory)
         raise DebloatError("root uninstall failed safely; rerun uninstall to reconcile and retry")
@@ -985,7 +1024,8 @@ def main(argv: list[str] | None = None) -> int:
             if state["phase"].startswith("uninstall_") or state["phase"] == "uninstalled_verified":
                 raise DebloatError("status is unavailable during or after root uninstall")
             identity = fetch_identity(address, 10)
-            require_compatible(identity, manifest["target"])
+            require_runtime_compatible(identity, manifest["target"])
+            require_same_device(identity, state["identity"])
             transport, transport_directory = local_tls_transport(address, args.state_root)
             if transport_directory != directory:
                 raise DebloatError("status transport returned an unexpected state directory")

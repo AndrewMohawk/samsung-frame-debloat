@@ -40,7 +40,7 @@ class HomePatchTests(unittest.TestCase):
         self.assertIn(stage, calls[0])
         self.assertIn("rm -rf --", calls[0])
 
-    def test_home_patch_is_hard_gated_to_exact_firmware_hashes(self):
+    def test_home_patch_is_hard_gated_to_recognized_binary_hashes(self):
         self.assertEqual(
             home.STOCK_HASHES["CompHome.dll"],
             "ec4541301a818efd308461c900efde0524f2243226c2db951b1f63674fcff35f",

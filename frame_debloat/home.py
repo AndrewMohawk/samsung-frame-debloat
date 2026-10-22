@@ -226,11 +226,15 @@ if test -e "$backup"; then mv "$backup" {TERRA_NATIVE}; fi
 """
 
 
-def install_home(transport: TlsRootTransport, state_directory: Path, dotnet: str = "dotnet") -> None:
+def _prepared_home_paths(state_directory: Path) -> tuple[Path, Path]:
+    return state_directory / "home" / "source", state_directory / "home" / "patched"
+
+
+def prepare_home(transport: TlsRootTransport, state_directory: Path, dotnet: str = "dotnet") -> None:
+    """Fetch and patch a recognized Home profile without changing TV state."""
     executable = preflight_host(dotnet)
 
-    source = state_directory / "home" / "source"
-    patched = state_directory / "home" / "patched"
+    source, patched = _prepared_home_paths(state_directory)
     source.mkdir(parents=True, exist_ok=True, mode=0o700)
     source.chmod(0o700)
     if patched.exists():
@@ -256,6 +260,27 @@ def install_home(transport: TlsRootTransport, state_directory: Path, dotnet: str
     for name, expected in PATCHED_HASHES.items():
         if _sha((patched / name).read_bytes()) != expected:
             raise HomeError(f"patched Home assembly hash mismatch: {name}")
+
+    target_check = f"""set -eu
+test ! -e {shlex.quote(PERSISTENT)}
+for target in {shlex.quote(HOME_DLL)} {shlex.quote(TERRA_DLL)}; do
+  ! awk -v p="$target" '$2==p{{found=1}} END{{exit found ? 0 : 1}}' /proc/mounts
+done
+test "$(sha256sum {TERRA_NATIVE} | cut -d' ' -f1)" = {STOCK_HASHES['CompTerra.ni.dll']}
+printf 'Home target preflight verified\n'
+"""
+    if "Home target preflight verified" not in transport.run(target_check):
+        raise HomeError("Home target preflight returned an unexpected result")
+
+
+def install_prepared_home(transport: TlsRootTransport, state_directory: Path) -> None:
+    """Commit a previously validated Home profile as reversible overlays."""
+    source, patched = _prepared_home_paths(state_directory)
+    for name in ("CompHome.dll", "CompTerra.dll"):
+        if not (source / name).is_file() or _sha((source / name).read_bytes()) != STOCK_HASHES[name]:
+            raise HomeError(f"prepared stock Home assembly hash mismatch: {name}")
+        if not (patched / name).is_file() or _sha((patched / name).read_bytes()) != PATCHED_HASHES[name]:
+            raise HomeError(f"prepared patched Home assembly hash mismatch: {name}")
 
     stage = f"/opt/frame-debloat-home-stage-{secrets.token_hex(6)}"
     _home_stage_journal(state_directory, stage, False)
@@ -319,6 +344,12 @@ printf 'Home overlay postconditions verified\\n'
         except BaseException:
             pass
         raise
+
+
+def install_home(transport: TlsRootTransport, state_directory: Path, dotnet: str = "dotnet") -> None:
+    """Prepare and commit Home; retained as a compatibility wrapper."""
+    prepare_home(transport, state_directory, dotnet)
+    install_prepared_home(transport, state_directory)
 
 
 def inspect_home(transport: TlsRootTransport) -> str:

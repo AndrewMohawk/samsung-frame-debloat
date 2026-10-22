@@ -60,9 +60,12 @@ class ManifestTests(unittest.TestCase):
     def setUp(self):
         self.manifest = cli.load_manifest()
 
-    def test_manifest_is_exactly_the_verified_target(self):
-        self.assertEqual(self.manifest["target"]["model"], "QN55LS03FAFXZA")
-        self.assertEqual(self.manifest["target"]["firmware"], "T-PTMFAKUC-0090-1301.0")
+    def test_manifest_separates_runtime_profile_from_tested_reference(self):
+        self.assertEqual(self.manifest["tested_reference"]["model"], "QN55LS03FAFXZA")
+        self.assertEqual(self.manifest["tested_reference"]["firmware"], "T-PTMFAKUC-0090-1301.0")
+        self.assertNotIn("model", self.manifest["target"])
+        self.assertNotIn("firmware", self.manifest["target"])
+        self.assertEqual(self.manifest["target"]["operating_system"], "Tizen 9.0")
         self.assertEqual({item["id"] for item in self.manifest["applications"]}, EXPECTED_APPS)
 
     def test_manifest_has_only_verified_service_controls(self):
@@ -134,8 +137,8 @@ class ManifestTests(unittest.TestCase):
             cli.baseline_command(self.manifest),
             cli.strict_baseline_postcondition_command(self.manifest, valid_baseline(self.manifest)),
             cli.bootstrap_stage_absent_command(valid_state(self.manifest, {
-                "model": self.manifest["target"]["model"],
-                "firmware": self.manifest["target"]["firmware"],
+                "model": self.manifest["tested_reference"]["model"],
+                "firmware": self.manifest["tested_reference"]["firmware"],
                 "operating_system": self.manifest["target"]["operating_system"],
             })),
         ])
@@ -173,23 +176,42 @@ class CliTests(unittest.TestCase):
         receipt.assert_not_called()
         self.assertIn("DRY RUN", output.getvalue())
 
-    def test_compatibility_mismatch_is_rejected(self):
+    def test_model_and_firmware_do_not_restrict_fresh_install(self):
         target = cli.load_manifest()["target"]
-        with self.assertRaisesRegex(cli.DebloatError, "firmware"):
-            cli.require_compatible(
-                {
-                    "model": target["model"],
-                    "firmware": "different",
-                    "operating_system": target["operating_system"],
-                },
+        cli.require_runtime_compatible(
+            {
+                "model": "QN65LS03FAFXZA",
+                "firmware": "a-different-firmware",
+                "operating_system": target["operating_system"],
+            },
+            target,
+        )
+
+    def test_runtime_platform_and_malformed_identity_are_rejected(self):
+        target = cli.load_manifest()["target"]
+        with self.assertRaisesRegex(cli.DebloatError, "operating_system"):
+            cli.require_runtime_compatible(
+                {"model": "Frame", "firmware": "1", "operating_system": "Tizen 8.0"},
                 target,
+            )
+        with self.assertRaisesRegex(cli.DebloatError, "model"):
+            cli.require_runtime_compatible(
+                {"model": "bad\nmodel", "firmware": "1", "operating_system": "Tizen 9.0"},
+                target,
+            )
+
+    def test_existing_transaction_remains_bound_to_recorded_identity(self):
+        with self.assertRaisesRegex(cli.DebloatError, "firmware"):
+            cli.require_same_device(
+                {"model": "Frame", "firmware": "2", "operating_system": "Tizen 9.0"},
+                {"model": "Frame", "firmware": "1", "operating_system": "Tizen 9.0"},
             )
 
     def test_combined_install_records_baseline_and_verifies_home(self):
         manifest = cli.load_manifest()
         identity = {
-            "model": manifest["target"]["model"],
-            "firmware": manifest["target"]["firmware"],
+            "model": "QN65LS03FAFXZA",
+            "firmware": "T-PTMFAKUC-0099-9999.9",
             "operating_system": manifest["target"]["operating_system"],
         }
         baseline_lines = ["BOOT_ID=11111111-1111-1111-1111-111111111111"]
@@ -218,12 +240,17 @@ class CliTests(unittest.TestCase):
             (directory / "bootstrap-state.json").write_text(json.dumps(bootstrap_state) + "\n")
             with mock.patch.object(cli, "fetch_identity", return_value=identity), mock.patch.object(
                 cli, "sdb_preflight"
-            ), mock.patch.object(
+            ) as sdb_gate, mock.patch.object(
                 cli, "bootstrap_current_boot", return_value=(FakeTransport(), directory)
-            ), mock.patch.object(cli, "home_preflight_host", return_value="dotnet"), mock.patch.object(
-                cli, "install_home"
+            ) as bootstrap, mock.patch.object(cli, "home_preflight_host", return_value="dotnet"), mock.patch.object(
+                cli, "prepare_home"
+            ) as home_prepare, mock.patch.object(
+                cli, "install_prepared_home"
             ) as home_install, contextlib.redirect_stdout(io.StringIO()):
                 cli.execute_install("192.168.1.50", Path(temporary) / "state", manifest)
+            sdb_gate.assert_called_once_with("192.168.1.50", manifest["target"], identity["model"])
+            self.assertEqual(bootstrap.call_args.args[2], identity["model"])
+            home_prepare.assert_called_once()
             home_install.assert_called_once()
             state = json.loads((directory / "install-state.json").read_text())
             baseline = json.loads((directory / "baseline.json").read_text())
@@ -233,11 +260,55 @@ class CliTests(unittest.TestCase):
         self.assertTrue(any("pkgcmd -D" in command for command in calls))
         self.assertTrue(any("debloat postconditions verified" in command for command in calls))
 
+    def test_home_profile_failure_precedes_cleanup_mutation(self):
+        manifest = cli.load_manifest()
+        identity = {
+            "model": "QN65LS03FAFXZA",
+            "firmware": "unrecognized-firmware",
+            "operating_system": manifest["target"]["operating_system"],
+        }
+        baseline_lines = ["BOOT_ID=11111111-1111-1111-1111-111111111111"]
+        baseline_lines.extend(f"APP:{item['id']}=false" for item in manifest["applications"])
+        baseline_lines.extend(f"PATH:{item['path']}=absent" for item in manifest["condition_blockers"])
+        baseline_lines.extend(
+            f"MASK:/run/systemd/system/{unit}=absent" for unit in manifest["runtime_masks"]
+        )
+        calls = []
+
+        class FakeTransport:
+            def run(self, command):
+                calls.append(command)
+                if "root preflight ok" in command:
+                    return "root preflight ok: armv7l / System::Privileged\n"
+                if "BOOT_ID=" in command:
+                    return "\n".join(baseline_lines) + "\n"
+                return ""
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary) / "state" / "192.168.1.50"
+            directory.mkdir(parents=True)
+            (directory / "bootstrap-state.json").write_text(
+                json.dumps(valid_state(manifest, identity, "baseline_saved")) + "\n"
+            )
+            with mock.patch.object(cli, "fetch_identity", return_value=identity), mock.patch.object(
+                cli, "sdb_preflight"
+            ), mock.patch.object(
+                cli, "bootstrap_current_boot", return_value=(FakeTransport(), directory)
+            ), mock.patch.object(cli, "home_preflight_host", return_value="dotnet"), mock.patch.object(
+                cli, "prepare_home", side_effect=cli.HomeError("unknown Home profile")
+            ), mock.patch.object(cli, "install_prepared_home") as commit:
+                with self.assertRaisesRegex(cli.HomeError, "unknown Home profile"):
+                    cli.execute_install("192.168.1.50", Path(temporary) / "state", manifest)
+            state = json.loads((directory / "install-state.json").read_text())
+        commit.assert_not_called()
+        self.assertEqual(state["phase"], "failed_during_home_prepare")
+        self.assertFalse(any("pkgcmd -D" in command for command in calls))
+
     def test_root_recovery_preserves_install_journal(self):
         manifest = cli.load_manifest()
         identity = {
-            "model": manifest["target"]["model"],
-            "firmware": manifest["target"]["firmware"],
+            "model": manifest["tested_reference"]["model"],
+            "firmware": manifest["tested_reference"]["firmware"],
             "operating_system": manifest["target"]["operating_system"],
         }
 
@@ -266,8 +337,8 @@ class CliTests(unittest.TestCase):
     def test_root_recovery_rejects_malformed_transaction_before_sdb(self):
         manifest = cli.load_manifest()
         identity = {
-            "model": manifest["target"]["model"],
-            "firmware": manifest["target"]["firmware"],
+            "model": manifest["tested_reference"]["model"],
+            "firmware": manifest["tested_reference"]["firmware"],
             "operating_system": manifest["target"]["operating_system"],
         }
         with tempfile.TemporaryDirectory() as temporary:
@@ -288,8 +359,8 @@ class CliTests(unittest.TestCase):
     def test_root_recovery_rejects_journal_hash_drift_before_sdb(self):
         manifest = cli.load_manifest()
         identity = {
-            "model": manifest["target"]["model"],
-            "firmware": manifest["target"]["firmware"],
+            "model": manifest["tested_reference"]["model"],
+            "firmware": manifest["tested_reference"]["firmware"],
             "operating_system": manifest["target"]["operating_system"],
         }
         with tempfile.TemporaryDirectory() as temporary:
@@ -313,8 +384,8 @@ class CliTests(unittest.TestCase):
     def test_existing_immutable_baseline_refuses_reinstall(self):
         manifest = cli.load_manifest()
         identity = {
-            "model": manifest["target"]["model"],
-            "firmware": manifest["target"]["firmware"],
+            "model": manifest["tested_reference"]["model"],
+            "firmware": manifest["tested_reference"]["firmware"],
             "operating_system": manifest["target"]["operating_system"],
         }
 
@@ -341,8 +412,8 @@ class CliTests(unittest.TestCase):
         manifest = cli.load_manifest()
         baseline = valid_baseline(manifest)
         identity = {
-            "model": manifest["target"]["model"],
-            "firmware": manifest["target"]["firmware"],
+            "model": manifest["tested_reference"]["model"],
+            "firmware": manifest["tested_reference"]["firmware"],
             "operating_system": manifest["target"]["operating_system"],
         }
         events = []
@@ -373,8 +444,8 @@ class CliTests(unittest.TestCase):
     def test_full_uninstall_requires_completed_rollback_before_network(self):
         manifest = cli.load_manifest()
         identity = {
-            "model": manifest["target"]["model"],
-            "firmware": manifest["target"]["firmware"],
+            "model": manifest["tested_reference"]["model"],
+            "firmware": manifest["tested_reference"]["firmware"],
             "operating_system": manifest["target"]["operating_system"],
         }
         with tempfile.TemporaryDirectory() as temporary:
@@ -394,8 +465,8 @@ class CliTests(unittest.TestCase):
     def test_full_uninstall_verifies_receipt_and_retains_local_evidence(self):
         manifest = cli.load_manifest()
         identity = {
-            "model": manifest["target"]["model"],
-            "firmware": manifest["target"]["firmware"],
+            "model": manifest["tested_reference"]["model"],
+            "firmware": manifest["tested_reference"]["firmware"],
             "operating_system": manifest["target"]["operating_system"],
         }
 
@@ -455,8 +526,8 @@ class CliTests(unittest.TestCase):
     def test_failed_uninstall_receipt_keeps_dispatched_journal(self):
         manifest = cli.load_manifest()
         identity = {
-            "model": manifest["target"]["model"],
-            "firmware": manifest["target"]["firmware"],
+            "model": manifest["tested_reference"]["model"],
+            "firmware": manifest["tested_reference"]["firmware"],
             "operating_system": manifest["target"]["operating_system"],
         }
         state = valid_state(manifest, identity, "rolled_back_current_boot")
@@ -504,8 +575,8 @@ class CliTests(unittest.TestCase):
     def test_failed_uninstall_retry_reuses_token_and_reaches_verified(self):
         manifest = cli.load_manifest()
         identity = {
-            "model": manifest["target"]["model"],
-            "firmware": manifest["target"]["firmware"],
+            "model": manifest["tested_reference"]["model"],
+            "firmware": manifest["tested_reference"]["firmware"],
             "operating_system": manifest["target"]["operating_system"],
         }
         token = "uninstall-0123456789abcdef"
@@ -569,8 +640,8 @@ class CliTests(unittest.TestCase):
     def test_terminal_uninstall_corrupt_receipt_fails_without_network(self):
         manifest = cli.load_manifest()
         identity = {
-            "model": manifest["target"]["model"],
-            "firmware": manifest["target"]["firmware"],
+            "model": manifest["tested_reference"]["model"],
+            "firmware": manifest["tested_reference"]["firmware"],
             "operating_system": manifest["target"]["operating_system"],
         }
         state = valid_state(manifest, identity, "uninstalled_verified")

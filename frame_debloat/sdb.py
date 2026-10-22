@@ -1,14 +1,14 @@
-"""Bounded Samsung Debug Bridge transport for the supported Frame target."""
+"""Bounded Samsung Debug Bridge transport with endpoint identity binding."""
 
 from __future__ import annotations
 
 import base64
+import re
 import socket
 import struct
 import time
 
 
-MODEL = b"device::QN55LS03FAFXZA::0"
 STAGING_PREFIX = "/home/owner/share/tmp/sdk_tools/"
 MAX_PACKET = 4096
 MAX_OUTPUT = 1024 * 1024
@@ -16,6 +16,19 @@ MAX_OUTPUT = 1024 * 1024
 
 class SdbError(RuntimeError):
     pass
+
+
+def banner_model(banner: bytes, expected_model: str) -> str:
+    raw = banner.rstrip(b"\0")
+    match = re.fullmatch(rb"device::([A-Za-z0-9._-]{1,64})::0", raw)
+    if match is None:
+        raise SdbError("unexpected SDB identity format")
+    model = match.group(1).decode("ascii")
+    if model != expected_model:
+        raise SdbError(
+            f"SDB model does not match the public TV identity: {model!r} != {expected_model!r}"
+        )
+    return model
 
 
 def _packet(command: str, arg0: int = 0, arg1: int = 0, payload: bytes = b"") -> bytes:
@@ -53,7 +66,9 @@ def _receive(sock: socket.socket, deadline: float) -> tuple[str, int, int, bytes
     return command.to_bytes(4, "little").decode("ascii"), arg0, arg1, data
 
 
-def request(host: str, service: str, timeout: float = 12) -> dict[str, object]:
+def request(
+    host: str, service: str, *, expected_model: str, timeout: float = 12
+) -> dict[str, object]:
     encoded = service.encode("utf-8")
     if b"\0" in encoded or len(encoded) >= MAX_PACKET:
         raise ValueError("SDB service must be under 4096 bytes and contain no NUL")
@@ -68,8 +83,9 @@ def request(host: str, service: str, timeout: float = 12) -> dict[str, object]:
         events.append(command)
         if command == "AUTH":
             raise SdbError("TV requested SDB authentication")
-        if command != "CNXN" or banner.rstrip(b"\0") != MODEL:
-            raise SdbError("unexpected SDB identity")
+        if command != "CNXN":
+            raise SdbError("unexpected SDB connection response")
+        model = banner_model(banner, expected_model)
         sock.sendall(_packet("OPEN", 1, 0, encoded + b"\0"))
         while True:
             command, arg0, arg1, data = _receive(sock, deadline)
@@ -97,6 +113,7 @@ def request(host: str, service: str, timeout: float = 12) -> dict[str, object]:
                 raise SdbError(f"unexpected SDB event: {command}")
     return {
         "banner": banner.rstrip(b"\0").decode("utf-8", errors="replace"),
+        "model": model,
         "stream_opened": opened,
         "events": events,
         "output": output.decode("utf-8", errors="replace"),
@@ -107,15 +124,20 @@ def request(host: str, service: str, timeout: float = 12) -> dict[str, object]:
 class Sync:
     """Upload only to the owner SDK staging tree."""
 
-    def __init__(self, host: str, timeout: float = 60):
+    def __init__(self, host: str, *, expected_model: str, timeout: float = 60):
         self.deadline = time.monotonic() + timeout
         self.sock = socket.create_connection((host, 26101), timeout=5)
         self.buffer = bytearray()
         self.sock.sendall(_packet("CNXN", 0x01000000, MAX_PACKET, b"host::\0"))
         command, _, _, banner = _receive(self.sock, self.deadline)
-        if command != "CNXN" or banner.rstrip(b"\0") != MODEL:
+        if command != "CNXN":
             self.sock.close()
-            raise SdbError("unexpected SDB identity")
+            raise SdbError("unexpected SDB connection response")
+        try:
+            self.model = banner_model(banner, expected_model)
+        except SdbError:
+            self.sock.close()
+            raise
         self.sock.sendall(_packet("OPEN", 1, 0, b"sync:\0"))
         command, self.peer, local, _ = _receive(self.sock, self.deadline)
         if command != "OKAY" or local != 1:

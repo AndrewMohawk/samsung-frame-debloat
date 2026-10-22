@@ -1,23 +1,22 @@
 # Samsung Frame Debloat
 
-An experimental, dry-run-first installer for the exact 2025 Samsung Frame that we tested. It verifies the television, uses the Tizen 9 SDB filename-injection and signed-archive path to obtain root for the current boot, creates fresh per-TV mutual-TLS credentials, and applies the same advertising, analytics, TV Plus, Remote PC, and Home cleanup used on the research TV.
+An experimental, dry-run-first installer for Samsung TVs with the same Tizen 9 and ARMv7 platform used by the Frame we tested. It verifies the television, uses the SDB filename-injection and signed-archive path to obtain root for the current boot, creates fresh per-TV mutual-TLS credentials, and applies the same advertising, analytics, TV Plus, Remote PC, and Home cleanup used on the research TV.
 
 **This repository is private while the installer is being prepared for a second-device test.** The research TV proved each underlying stage, but this newly combined installer has not yet been run from stock state on a second television.
 
-## Exact compatibility gate
+## Compatibility gate
 
-Every modifying run requires all of these values:
+Model and firmware are observed and recorded, but they are not allowlisted. Every modifying run requires these capabilities:
 
 | Field | Required value |
 | --- | --- |
-| Model | `QN55LS03FAFXZA` |
-| Firmware | `T-PTMFAKUC-0090-1301.0` |
 | Operating system | Tizen 9.0 |
 | Architecture | `armv7l` |
-| SDB identity | `device::QN55LS03FAFXZA::0` |
+| SDB identity | A valid `device::MODEL::0` banner whose model matches the public TV identity |
 | Root context | `System::Privileged` |
+| Home profile | Exact recognized hashes for `CompHome.dll`, `CompTerra.dll`, and `CompTerra.ni.dll` |
 
-Other sizes, model years, regions, and firmware revisions are unsupported. The installer refuses a hostname, public address, identity mismatch, unknown Home assembly, occupied root port, incomplete credential set, or failed postcondition.
+The only physically tested reference is `QN55LS03FAFXZA` on `T-PTMFAKUC-0090-1301.0`. Other models and firmware can proceed when the runtime checks pass. The installer still refuses a hostname, public address, cross-endpoint identity mismatch, incompatible platform, unknown Home assembly profile, occupied root port, incomplete credential set, or failed postcondition. Existing install state remains bound to the model and firmware recorded for that transaction so it cannot be replayed against a different TV at the same IP address.
 
 ## What it does
 
@@ -40,7 +39,7 @@ The UI filter changes what Home renders. It does not prove that Home stopped req
 
 You need:
 
-- The exact television and firmware shown above on a private network you control.
+- A Samsung TV on a private network you control that reports Tizen 9.0 and ARMv7 over SDB.
 - Python 3.10 or newer.
 - A .NET 8 or newer desktop runtime for the local Home patcher.
 - Developer Mode enabled on the TV, with the Host PC IP set to this computer's private IPv4 address, followed by a full TV restart.
@@ -71,14 +70,15 @@ After reviewing the plan and [`docs/SAFETY.md`](docs/SAFETY.md), run the install
 
 The modifying run:
 
-1. Reads the public model and firmware endpoints.
-2. Verifies the exact SDB banner, Tizen version, and architecture.
+1. Reads and records the public model and firmware identity.
+2. Verifies that SDB reports the same model, Tizen 9.0, and ARMv7.
 3. Generates a fresh server and client certificate set under `~/.local/share/samsung-frame-debloat/TV_IP/`.
 4. Uploads a checksum-pinned managed helper and a one-use signed root action.
 5. Starts an mTLS root service on TCP 26446 and pins its server certificate.
 6. Captures the cleanup baseline.
-7. Applies and verifies the manifest.
-8. Installs the Home overlay and verifies its hashes, mounts, and native-image state.
+7. Downloads and locally patches a recognized Home assembly profile without changing Home.
+8. Applies and verifies the manifest.
+9. Installs the prepared Home overlay and verifies its hashes, mounts, and native-image state.
 
 The client private key remains on the owner's computer. The server key is placed only on that TV. A client without the generated certificate is rejected. After the technical checks pass, visually confirm the banner, launcher, Continue Playing, remote navigation, Art Mode, and SmartThings.
 
@@ -110,7 +110,7 @@ After rollback has completed, a separate dry-run-first command removes the root 
 .venv/bin/frame-debloat uninstall --tv 192.168.1.50 --execute
 ```
 
-Uninstall rechecks the exact target, recorded baseline, stock Home hashes and mounts, bootstrap staging paths, root directory contents, file hashes, modes, ownership, running unit, and process ID. It then schedules a delayed one-shot finalizer so the TLS command can return before its own service is stopped. The finalizer removes the runtime unit and exact root files, confirms port 26446 is no longer listening, and writes a token-bound receipt to owner-readable SDK staging. The computer retrieves and validates that receipt over SDB before recording completion. Local credentials, journals, baseline, and the receipt are retained as private recovery evidence.
+Uninstall rechecks the recorded transaction identity, baseline, stock Home hashes and mounts, bootstrap staging paths, root directory contents, file hashes, modes, ownership, running unit, and process ID. It then schedules a delayed one-shot finalizer so the TLS command can return before its own service is stopped. The finalizer removes the runtime unit and exact root files, confirms port 26446 is no longer listening, and writes a token-bound receipt to owner-readable SDK staging. The computer retrieves and validates that receipt over SDB before recording completion. Local credentials, journals, baseline, and the receipt are retained as private recovery evidence.
 
 ## Current limitation: reboot persistence
 
@@ -132,6 +132,6 @@ All automated tests are offline:
 PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m unittest discover -s tests -v
 ```
 
-The suite covers the exact target manifest, dry-run behavior, private-address gate, packaged asset hashes, certificate permissions and pinning, filename bound, the generated TLS shell and client end to end on localhost, shell syntax, postconditions, two-pass baseline rollback, delayed uninstall generation, receipt validation, and resumable uninstall journaling.
+The suite covers the capability manifest, dynamic public/SDB identity binding, dry-run behavior, private-address gate, packaged asset hashes, certificate permissions and pinning, filename bound, the generated TLS shell and client end to end on localhost, Home preparation before cleanup mutation, shell syntax, postconditions, two-pass baseline rollback, delayed uninstall generation, receipt validation, and resumable uninstall journaling.
 
 See [`docs/ROOT.md`](docs/ROOT.md) for the root chain and [`docs/SAFETY.md`](docs/SAFETY.md) for the failure and recovery boundaries.

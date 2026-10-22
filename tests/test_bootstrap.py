@@ -18,6 +18,16 @@ from frame_debloat.transport import TlsRootTransport
 
 
 class BootstrapTests(unittest.TestCase):
+    def test_sdb_banner_is_dynamic_and_bound_to_public_model(self):
+        self.assertEqual(
+            sdb.banner_model(b"device::QN65LS03FAFXZA::0\0", "QN65LS03FAFXZA"),
+            "QN65LS03FAFXZA",
+        )
+        with self.assertRaisesRegex(sdb.SdbError, "does not match"):
+            sdb.banner_model(b"device::QN55LS03FAFXZA::0", "QN65LS03FAFXZA")
+        with self.assertRaisesRegex(sdb.SdbError, "format"):
+            sdb.banner_model(b"device::bad model::0", "bad model")
+
     def test_address_gate_accepts_only_literal_private_ipv4(self):
         self.assertEqual(bootstrap.private_ipv4("192.168.1.50"), "192.168.1.50")
         for value in ("frame.local", "8.8.8.8", "127.0.0.1", "::1", "http://192.168.1.50"):
@@ -185,7 +195,7 @@ class BootstrapTests(unittest.TestCase):
 
         import unittest.mock as mock
         with mock.patch.object(bootstrap, "Sync", FakeSync):
-            receipt = bootstrap.wait_uninstall_receipt("192.168.1.50", token, timeout=1)
+            receipt = bootstrap.wait_uninstall_receipt("192.168.1.50", token, "QN55LS03FAFXZA", timeout=1)
         self.assertEqual(receipt["token"], token)
 
     def test_present_wrong_token_receipt_is_an_integrity_error(self):
@@ -208,7 +218,7 @@ class BootstrapTests(unittest.TestCase):
         with mock.patch.object(bootstrap, "Sync", FakeSync), self.assertRaises(
             bootstrap.ReceiptIntegrityError
         ):
-            bootstrap.wait_uninstall_receipt("192.168.1.50", token, timeout=1)
+            bootstrap.wait_uninstall_receipt("192.168.1.50", token, "QN55LS03FAFXZA", timeout=1)
 
     def test_sdb_upload_can_stage_private_keys_as_mode_0600(self):
         sync = object.__new__(sdb.Sync)
@@ -234,9 +244,9 @@ class BootstrapTests(unittest.TestCase):
         # The helper raises before the network call if the bound is exceeded.
         import unittest.mock as mock
         with mock.patch.object(bootstrap, "request", return_value={}):
-            bootstrap._inject("192.168.1.50", "true")
+            bootstrap._inject("192.168.1.50", "true", "QN55LS03FAFXZA")
         with self.assertRaises(bootstrap.BootstrapError):
-            bootstrap._inject("192.168.1.50", "x" * 1000)
+            bootstrap._inject("192.168.1.50", "x" * 1000, "QN55LS03FAFXZA")
 
     def test_generated_tls_service_and_client_complete_a_command(self):
         openssl = shutil.which("openssl")

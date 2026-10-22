@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "samsung-frame-debloat"
-version = "0.3.0"
-description = "Exact-firmware root bootstrap and debloat controls for the 2025 Samsung Frame"
+version = "0.4.0"
+description = "Capability-gated root bootstrap and debloat controls for Tizen 9 Samsung TVs"
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}

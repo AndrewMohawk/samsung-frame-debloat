@@ -143,7 +143,9 @@ def _signed_archive(script: str) -> tuple[bytes, bytes, bytes]:
     return blob, signature, public
 
 
-def _inject(host: str, script: str, timeout: float = 30) -> dict[str, object]:
+def _inject(
+    host: str, script: str, expected_model: str, timeout: float = 30
+) -> dict[str, object]:
     encoded = base64.b64encode(script.encode("ascii")).decode("ascii")
     service = (
         "shell:0 appinstall tpk new2.tpk`printf${IFS}%s${IFS}"
@@ -152,11 +154,13 @@ def _inject(host: str, script: str, timeout: float = 30) -> dict[str, object]:
     )
     if len(service) >= 510:
         raise BootstrapError("bootstrap command exceeds the tested filename bound")
-    return request(host, service, timeout=timeout)
+    return request(host, service, timeout=timeout, expected_model=expected_model)
 
 
-def sdb_preflight(host: str, target: dict[str, str]) -> dict[str, str]:
-    result = request(host, "capability:", timeout=10)
+def sdb_preflight(
+    host: str, target: dict[str, str], expected_model: str
+) -> dict[str, str]:
+    result = request(host, "capability:", timeout=10, expected_model=expected_model)
     if not result["stream_opened"] or not str(result["output"]).strip():
         raise BootstrapError("SDB capability service did not return data; enable Developer Mode and restart the TV")
     fields = {
@@ -166,8 +170,10 @@ def sdb_preflight(host: str, target: dict[str, str]) -> dict[str, str]:
     }
     if fields.get("cpu_arch") != target["architecture"]:
         raise BootstrapError(f"SDB architecture mismatch: {fields.get('cpu_arch')!r}")
-    if fields.get("platform_version") != "9.0":
+    expected_platform = target["operating_system"].removeprefix("Tizen ")
+    if fields.get("platform_version") != expected_platform:
         raise BootstrapError(f"SDB platform mismatch: {fields.get('platform_version')!r}")
+    fields["sdb_model"] = str(result["model"])
     return fields
 
 
@@ -613,13 +619,19 @@ def cleanup_uninstall_attempt_command(
     return "\n".join(lines)
 
 
-def wait_uninstall_receipt(tv_address: str, token: str, timeout: float = 30) -> dict[str, object]:
+def wait_uninstall_receipt(
+    tv_address: str, token: str, expected_model: str, timeout: float = 30
+) -> dict[str, object]:
     names = _uninstall_names(token)
     deadline = time.monotonic() + timeout
     last_error: BaseException | None = None
     while time.monotonic() < deadline:
         try:
-            with Sync(tv_address, timeout=min(10, max(1, deadline - time.monotonic()))) as sync:
+            with Sync(
+                tv_address,
+                timeout=min(10, max(1, deadline - time.monotonic())),
+                expected_model=expected_model,
+            ) as sync:
                 raw = sync.get(names["receipt"], limit=16384)
         except (OSError, TimeoutError, SdbError) as exc:
             last_error = exc
@@ -658,6 +670,7 @@ def _require_client_certificate(host: str, timeout: float) -> None:
 def bootstrap_current_boot(
     tv_address: str,
     target: dict[str, str],
+    expected_model: str,
     state_root: Path | None = None,
     timeout: float = 30,
 ) -> tuple[TlsRootTransport, Path]:
@@ -676,7 +689,7 @@ def bootstrap_current_boot(
         except (OSError, TimeoutError, TransportError) as exc:
             raise BootstrapError("TCP 26446 is already in use by an unrecognized service") from exc
 
-    capabilities = sdb_preflight(host, target)
+    capabilities = sdb_preflight(host, target, expected_model)
     assets = verify_assets()
     bootstrap_state_path = directory / "bootstrap-state.json"
     if bootstrap_state_path.exists():
@@ -698,7 +711,7 @@ def bootstrap_current_boot(
             f"rm -f -- {shlex.quote(STAGING + '/on-demand/' + old_package + '.tar.gz')} "
             f"{shlex.quote(STAGING + '/on-demand/' + old_package + '.tar.gz.signature')}"
         )
-        _inject(host, cleanup)
+        _inject(host, cleanup, expected_model)
     package = "archive-root-" + secrets.token_hex(8)
     stage = f"{STAGING}/{package}"
     server_files = {
@@ -726,8 +739,12 @@ def bootstrap_current_boot(
         "asset_hashes": {**EXPECTED_ASSET_HASHES, **action_hashes},
     }
     _write_json(bootstrap_state_path, journal)
-    _inject(host, f"umask 077;mkdir -p {stage} {STAGING}/on-demand;chmod 700 {stage} {STAGING}/on-demand")
-    with Sync(host) as sync:
+    _inject(
+        host,
+        f"umask 077;mkdir -p {stage} {STAGING}/on-demand;chmod 700 {stage} {STAGING}/on-demand",
+        expected_model,
+    )
+    with Sync(host, expected_model=expected_model) as sync:
         for name, data in uploads.items():
             sync.put(f"{stage}/{name}", data, 0o600 if name == "server.key" else 0o644)
         sync.put(f"{STAGING}/on-demand/{package}.tar.gz", action)
@@ -737,7 +754,7 @@ def bootstrap_current_boot(
 
     command = f"mkdir {stage}/once 2>/dev/null&&/usr/bin/dotnet {stage}/ArchiveRoot.dll {package}"
     try:
-        _inject(host, command)
+        _inject(host, command, expected_model)
     except (OSError, TimeoutError, SdbError):
         pass
     deadline = time.monotonic() + timeout

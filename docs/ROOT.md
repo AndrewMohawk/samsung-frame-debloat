@@ -2,8 +2,8 @@
 
 This installer packages the root chain demonstrated on the owned `QN55LS03FAFXZA` running `T-PTMFAKUC-0090-1301.0`.
 
-1. The tool reads the public Samsung and AirPlay identity endpoints and requires the exact target tuple.
-2. It opens SDB only at the explicitly supplied private IPv4 address and requires the exact banner `device::QN55LS03FAFXZA::0`, Tizen 9.0, and ARMv7 capability fields.
+1. The tool reads and records the public Samsung and AirPlay model, firmware, and operating-system identity. Model and firmware are evidence rather than an install allowlist.
+2. It opens SDB only at the explicitly supplied private IPv4 address, strictly parses the `device::MODEL::0` banner, requires its model to match the public Samsung identity, and requires the Tizen 9.0 and ARMv7 capability fields.
 3. A bounded `appinstall` package-filename injection runs a short command as the SDK user. The request may close before SDB reports a conventional success result, so the installer never treats the transport close as proof.
 4. The command starts the locally authored `ArchiveRoot.dll`. Inside a private mount namespace it temporarily bind-mounts an ephemeral archive verification key and a one-line UID-0 passwd view, then invokes Samsung's `sdbd-tarlauncher` on a freshly signed archive.
 5. The root archive installs a small OpenSSL service for the current boot. The TV verifies the per-device client certificate; the client pins the TV server certificate by its DER SHA-256 digest.
@@ -13,6 +13,8 @@ This installer packages the root chain demonstrated on the owned `QN55LS03FAFXZA
 The stock `/etc/passwd` and `/usr/share/sdbd/public.pem` are only overlaid inside the helper's private mount namespace. The installer does not replace either stock file.
 
 The packaged `ArchiveRoot.dll` is locally authored and checksum pinned. Its runtime configuration selects the .NET 6 runtime present in this firmware. No Samsung binary or signing identity is included.
+
+Passing the root checks does not imply that every cleanup target is compatible. Before changing application or service state, the installer requires the known Home assembly and native-image hashes and a complete, unambiguous baseline for the configured package and service paths. Unknown Home binaries stop safely after root bootstrap and before debloat mutations.
 
 ## Authentication
 

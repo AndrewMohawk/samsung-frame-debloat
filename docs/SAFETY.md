@@ -5,8 +5,9 @@
 The installer makes no TV connection without `--apply`. A modifying run stops before mutation when any of these checks fail:
 
 - The address is not one literal private IPv4 address.
-- Public model, firmware, or operating-system identity differs.
-- The SDB banner, platform, or CPU architecture differs.
+- Public model, firmware, or operating-system identity is missing, malformed, or oversized.
+- The SDB banner is malformed or its model differs from the public identity.
+- The SDB platform or CPU architecture differs from Tizen 9.0 and ARMv7.
 - A packaged helper or patcher hash differs.
 - TCP 26446 already belongs to an unrecognized service.
 - Local credentials are incomplete or have unsafe permissions.
@@ -25,6 +26,8 @@ Private state is stored under `~/.local/share/samsung-frame-debloat/TV_IP/` by d
 - The owner's original Home assemblies and locally generated patched copies.
 
 Do not publish or share this directory.
+
+Fresh installs do not restrict the observed model or firmware. Once a transaction is created, recovery, status, rollback, and uninstall require the same recorded model, firmware, and operating-system identity. This prevents a reused IP address from applying one TV's private credentials or baseline to another device. An OTA therefore requires an explicit migration design with a stable hardware identifier before lifecycle operations can safely accept firmware drift.
 
 ## Ambiguous transport failures
 
@@ -54,4 +57,4 @@ If Home setup stops after creating `/opt/frame-managed-home-2025`, do not delete
 
 ## Evidence boundary
 
-The underlying stages worked on one owned TV. This combined installer and its full-uninstall transaction are locally tested and remain experimental until a second compatible television completes install, changed-boot verification, guarded rollback, interruption recovery, and uninstall. Offline tests cannot prove the target firmware's final systemd state strings or SDB receipt visibility after teardown. It does not claim compatibility with any other model or firmware.
+The underlying stages worked on one owned TV. This combined installer and its full-uninstall transaction are locally tested and remain experimental until a second compatible television completes install, changed-boot verification, guarded rollback, interruption recovery, and uninstall. Offline tests cannot prove another firmware's final systemd state strings, Home assembly compatibility, or SDB receipt visibility after teardown. The runtime gates allow other model and firmware identities, but compatibility is established only when every capability, path, hash, baseline, and postcondition check succeeds.
