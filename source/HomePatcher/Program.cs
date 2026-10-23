@@ -41,15 +41,8 @@ foreach(var name in new[]{"CompHome.dll","CompTerra.dll"}) {
   if(current2025) foreach(var i in json.Body.Instructions.Where(x=>x.OpCode==OpCodes.Ldstr && x.Operand is string value && value.Contains("/run/frame-owner-home/banner.png"))) i.Operand=((string)i.Operand).Replace("/run/frame-owner-home/banner.png","/run/frame-owner-home-2025/banner.png");
   Replace(Method("CompTopBannerSetUpTileElement","Update"),Instruction.Create(OpCodes.Ldarg_0),Instruction.Create(OpCodes.Call,json),Instruction.Create(OpCodes.Call,uiSet),Instruction.Create(OpCodes.Ret));
   Replace(Method("CompTopBannerSetUpTile","OnSelected"),Instruction.Create(OpCodes.Ret));
-  if(true) {
-  var style="{\"extension\":{\"layer_type\":\"applist\",\"layer_style\":\"smallcontentnotitle01\",\"layer_height\":33,\"content_height\":23,\"title_height\":0,\"title_gap\":0,\"title_type\":\"none\",\"layer_focus_type\":\"lastposition\",\"description_type\":\"off\",\"focused_scale\":1.16,\"selected_scale\":1.08,\"scroll_type\":\"offset\",\"scroll_offset\":19,\"list_top_padding\":5,\"item_gap\":3,\"expected_width\":23,\"ui_version\":24,\"layer_gap\":3}}";
-  Replace(Method("CompLauncherElement","Update"),Instruction.Create(OpCodes.Ldarg_0),Instruction.Create(OpCodes.Ldstr,style),Instruction.Create(OpCodes.Call,uiSet),Instruction.Create(OpCodes.Ret));
-  var le=Method("CompLauncherLayerElement","Update");
-  var sizes=le.Body.Instructions.Where(x=>x.OpCode==OpCodes.Ldc_I4_S && (sbyte)x.Operand==13).ToArray();
-  if(sizes.Length!=2)throw new Exception("Unexpected launcher size IL");
-  foreach(var i in sizes)i.Operand=(sbyte)23;
-  changed.Add(le.FullName+": 23 x 23 unit tiles (previously 13 x 13)");
-  }
+  // Keep Samsung's stock launcher renderer and sizing. The prior 23-unit
+  // override made the application row dominate the screen.
 
  } else {
   var cb=m.GetType("ContentsBrowser.CBConfig");
@@ -87,7 +80,7 @@ foreach(var name in new[]{"CompHome.dll","CompTerra.dll"}) {
   changed.Add(f.FullName+": only launcher and existing Continue Watching; omit recommendation and sponsored rows");
  }
  m.Mvid=current2025
-  ? new Guid(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(Sha(source)+":frame-home-2025-v1:"+name))[..16])
+  ? new Guid(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(Sha(source)+(name=="CompHome.dll"?":frame-home-2025-v2:":":frame-home-2025-v1:")+name))[..16])
   : Guid.NewGuid();
  m.Write(output);
  using var verify=ModuleDefinition.ReadModule(output);

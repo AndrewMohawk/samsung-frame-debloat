@@ -50,6 +50,41 @@ class HomePatchTests(unittest.TestCase):
             "9f53a6e099af96b7f69413fd7e2413c70bb9eaaef5222a4c035f68187d8987ec",
         )
 
+    def test_theme_archive_has_both_complete_icon_sets(self):
+        assets = home.theme_assets()
+        self.assertEqual(len(assets), 20)
+        for theme in home.THEMES:
+            for store_id in home.THEME_STORE_IDS:
+                for size in ("152x152", "104x104"):
+                    self.assertIn(f"{theme}/{store_id}/{size}.png", assets)
+
+    def test_theme_switch_is_exact_and_restarts_home(self):
+        calls = []
+
+        class FakeTransport:
+            def run(self, command):
+                calls.append(command)
+                if "HOME_STATE=managed" in command:
+                    return "HOME_STATE=managed\n"
+                return "HOME_THEME=cinema\n"
+
+        home.set_home_theme(FakeTransport(), "cinema")
+        action = calls[-1]
+        self.assertIn('printf \'%s\\n\' cinema > "$p/theme.next"', action)
+        self.assertIn('"$p/home-apply.sh"', action)
+        self.assertIn("/opt/share/webappservice/apps_icon/all/3201907018807/152x152.png", action)
+        self.assertIn("app_launcher -k com.samsung.tv.home.media", action)
+        self.assertIn("HOME_THEME=cinema", action)
+        self.assertNotIn("find ", action)
+
+    def test_unknown_theme_is_rejected_before_transport(self):
+        class UnusedTransport:
+            def run(self, command):
+                self.fail("transport should not be used")
+
+        with self.assertRaises(home.HomeError):
+            home.set_home_theme(UnusedTransport(), "unknown")
+
 
 if __name__ == "__main__":
     unittest.main()

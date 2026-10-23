@@ -4,18 +4,21 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import os
 import secrets
 import shlex
 import shutil
 import subprocess
+import tarfile
 from pathlib import Path
 
 from .transport import TlsRootTransport
 
 
 PATCHER = Path(__file__).resolve().parent / "home_patcher"
+THEME_ARCHIVE = Path(__file__).resolve().parent / "home_themes.tar.gz"
 PERSISTENT = "/opt/frame-managed-home-2025"
 RUNTIME = "/run/frame-owner-home-2025"
 HOME_DLL = "/usr/apps/com.samsung.tv.coba.newhome/shared/res/CompHome.dll"
@@ -27,7 +30,7 @@ STOCK_HASHES = {
     "CompTerra.ni.dll": "9f53a6e099af96b7f69413fd7e2413c70bb9eaaef5222a4c035f68187d8987ec",
 }
 PATCHED_HASHES = {
-    "CompHome.dll": "b7f37e47da6058fbc80ad763de99518db7bda0a27814043a9f92fce11dbd073d",
+    "CompHome.dll": "113515e6cb671a3421abe07d00ea0ac4ab03ea8be493db04f634756ea6076ce6",
     "CompTerra.dll": "ae9d9b5c3e7d0da0a933a9764aead1f80ba0e37a982752493cf3dc11b2ce9bc4",
 }
 PATCHER_HASHES = {
@@ -37,9 +40,31 @@ PATCHER_HASHES = {
     "Mono.Cecil.dll": "831dca77470d85cb6ffbea3072daa7a3df5b7c9fcfd9c3f43674a9be99d4bfcf",
     "OwnerBanner.dll": "647f1b87040252c2173ba6b298115c1ef886139d0f801cfcccff0325566ffc45",
     "Patcher.deps.json": "80b2607b5589dd1db84bce20f810581da2a957065e370573b857a5fb29a58a1d",
-    "Patcher.dll": "bdb8361da572fdf24dd2484b49d580585aea5df787a2dcad6c3474909ba12fb2",
+    "Patcher.dll": "0b58e74cde7fda5af1582fd9cbd41006584b7bc469f195ef7984576478a740c8",
     "Patcher.runtimeconfig.json": "97c9700542b659150b230c3578b29530fd76ab01ec66a92cd16945e0245713df",
     "banner.png": "b76aa0941ca6f3ef2d62607331edb44d02c68f3999e8fec13104b8b09c3e20f8",
+}
+THEMES = ("gallery", "cinema")
+THEME_STORE_IDS = (
+    "3202301029760",
+    "3201910019365",
+    "3201907018807",
+    "3201901017640",
+    "3201601007625",
+)
+THEME_ARCHIVE_SHA256 = "ffe0d77a6996fb0b7f7a2886b701262b245e3c635ec9a90205fb58006f52d606"
+ICON_BASE = "/opt/share/webappservice/apps_icon/all"
+STOCK_ICON_HASHES = {
+    "3202301029760/152x152.png": "1adfd7059da88061465b81988ec802f633a584c70ce56b9a8c390bf5e42e7e3c",
+    "3202301029760/104x104.png": "b50448c22bcbbb1be229d46ba00f99999a6b2c84b4652b11d5d4cb33d44e5b29",
+    "3201910019365/152x152.png": "9b1653a6071f3cab4ce727f0ad0c51d85f5b5e7b11d025caa17c030747b8f1cd",
+    "3201910019365/104x104.png": "48b0791f64ad93349bab7c50cd6df789c921fd648173bd0ae2b4c2e3b06eead6",
+    "3201907018807/152x152.png": "8a1761dbf07c95c7a58b64632263e365a07d41f16a9b30ddc885cba018432ea6",
+    "3201907018807/104x104.png": "f542abdadfc5892911ac44050b96b51aa83c61c7d4bd5e68313f5843729fca3b",
+    "3201901017640/152x152.png": "445b6a889bb872001bc7d17b1ee598db2eca9dad7af0321fd0c3399419d17da9",
+    "3201901017640/104x104.png": "a8bdb7b9c5357873f18756ff716ea60e4283b497d53a349f6ccf5a1c3726a7e5",
+    "3201601007625/152x152.png": "a4bea374b3e2ded04546f9cfbf920ef22ff7d658060ed0278a37ee60c8c3870f",
+    "3201601007625/104x104.png": "b79874e71360c1a44e799722abe071970f52183c6bc7fa525f30a09f659365ca",
 }
 REFERENCE_PATHS = {
     "Tizen.TV.Service.CoBA.Common.dll": "/usr/share/dotnet.tizen/tvappapi/Tizen.TV.Service.CoBA.Common.dll",
@@ -53,6 +78,118 @@ class HomeError(RuntimeError):
 
 def _sha(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def theme_assets() -> dict[str, bytes]:
+    """Return the exact icon theme archive after validating its complete shape."""
+    raw = THEME_ARCHIVE.read_bytes()
+    if _sha(raw) != THEME_ARCHIVE_SHA256:
+        raise HomeError("Home theme archive hash mismatch")
+    expected = {
+        f"{theme}/{store_id}/{size}.png"
+        for theme in THEMES
+        for store_id in THEME_STORE_IDS
+        for size in ("152x152", "104x104")
+    }
+    result: dict[str, bytes] = {}
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
+        for member in archive.getmembers():
+            if not member.isfile() or member.name not in expected or member.name in result:
+                raise HomeError("Home theme archive contains an unexpected entry")
+            extracted = archive.extractfile(member)
+            if extracted is None:
+                raise HomeError("Home theme archive entry could not be read")
+            data = extracted.read()
+            size = int(member.name.rsplit("/", 1)[1].split("x", 1)[0])
+            if (
+                len(data) < 24
+                or data[:8] != b"\x89PNG\r\n\x1a\n"
+                or int.from_bytes(data[16:20], "big") != size
+                or int.from_bytes(data[20:24], "big") != size
+            ):
+                raise HomeError(f"Home theme icon has invalid PNG dimensions: {member.name}")
+            result[member.name] = data
+    if set(result) != expected:
+        raise HomeError("Home theme archive is incomplete")
+    return result
+
+
+def _theme_hash_checks(prefix: str, theme: str) -> str:
+    assets = theme_assets()
+    lines = []
+    for name, data in sorted(assets.items()):
+        if not name.startswith(theme + "/"):
+            continue
+        raw = prefix + "/themes/" + name
+        target = f'"{raw}"' if prefix.startswith("$") else shlex.quote(raw)
+        lines.append(
+            f'test "$(sha256sum {target} | cut -d\' \' -f1)" = {_sha(data)}'
+        )
+    return "\n".join(lines)
+
+
+def _icon_overlay_lines() -> str:
+    assets = theme_assets()
+    lines = ["same_inode() { test \"$(stat -c '%d:%i' \"$1\")\" = \"$(stat -c '%d:%i' \"$2\")\"; }"]
+    for relative, stock_hash in STOCK_ICON_HASHES.items():
+        gallery_hash = _sha(assets[f"gallery/{relative}"])
+        cinema_hash = _sha(assets[f"cinema/{relative}"])
+        target = f"{ICON_BASE}/{relative}"
+        lines.extend(
+            [
+                'case "$theme" in',
+                f"  gallery) expected={gallery_hash} ;;",
+                f"  cinema) expected={cinema_hash} ;;",
+                "esac",
+                f'source="$r/theme/$theme/{relative}"',
+                f'target={shlex.quote(target)}',
+                'if awk -v p="$target" \'$2==p {f=1} END {exit !f}\' /proc/mounts; then',
+                '  test "$(sha256sum "$target" | cut -d\' \' -f1)" = "$expected"',
+                '  same_inode "$source" "$target"',
+                "else",
+                f'  test "$(sha256sum "$target" | cut -d\' \' -f1)" = {stock_hash}',
+                '  mount --bind "$source" "$target"',
+                '  mount -o remount,bind,ro,nosuid,nodev "$target"',
+                '  test "$(sha256sum "$target" | cut -d\' \' -f1)" = "$expected"',
+                "fi",
+            ]
+        )
+    return "\n".join(lines)
+
+
+def _icon_unmount_lines() -> str:
+    lines = []
+    for relative in STOCK_ICON_HASHES:
+        target = f"{ICON_BASE}/{relative}"
+        lines.append(
+            f"target={shlex.quote(target)}; "
+            "if awk -v p=\"$target\" '$2==p {f=1} END {exit !f}' /proc/mounts; then umount \"$target\"; fi"
+        )
+    return "\n".join(lines)
+
+
+def _icon_inspect_lines() -> str:
+    assets = theme_assets()
+    lines = []
+    for relative, stock_hash in STOCK_ICON_HASHES.items():
+        gallery_hash = _sha(assets[f"gallery/{relative}"])
+        cinema_hash = _sha(assets[f"cinema/{relative}"])
+        target = f"{ICON_BASE}/{relative}"
+        lines.extend(
+            [
+                'case "$theme" in',
+                f"  gallery) expected={gallery_hash} ;;",
+                f"  cinema) expected={cinema_hash} ;;",
+                "esac",
+                f'target={shlex.quote(target)}',
+                'if awk -v p="$target" \'$2==p {f=1} END {exit !f}\' /proc/mounts; then',
+                '  test "$(sha256sum "$target" | cut -d\' \' -f1)" = "$expected"',
+                "else",
+                f'  test "$(sha256sum "$target" | cut -d\' \' -f1)" = {stock_hash}',
+                "fi",
+            ]
+        )
+    return "\n".join(lines)
 
 
 def _home_stage_journal(state_directory: Path, stage: str, committed: bool) -> None:
@@ -176,6 +313,10 @@ app_launcher -s com.samsung.tv.home.media -u 5001
 
 
 def home_apply_script() -> str:
+    theme_cases = "\n".join(
+        f"  {theme})\n{_theme_hash_checks('$p', theme)}\n    ;;" for theme in THEMES
+    )
+    icon_overlays = _icon_overlay_lines()
     return f"""#!/bin/sh
 set -eu
 p={PERSISTENT}
@@ -183,10 +324,30 @@ r={RUNTIME}
 test \"$(sha256sum $p/CompHome.dll | cut -d' ' -f1)\" = {PATCHED_HASHES['CompHome.dll']}
 test \"$(sha256sum $p/CompTerra.dll | cut -d' ' -f1)\" = {PATCHED_HASHES['CompTerra.dll']}
 test \"$(sha256sum $p/banner.png | cut -d' ' -f1)\" = {PATCHER_HASHES['banner.png']}
+theme=$(cat "$p/theme")
+case "$theme" in
+{theme_cases}
+  *) exit 78 ;;
+esac
 mkdir -p "$r"
 cp "$p/banner.png" "$r/banner.png"
 chmod 644 "$r/banner.png"
 chsmack -a _ "$r" "$r/banner.png"
+if test -e "$r/theme"; then
+  test "$(readlink "$r/theme/current")" = "$theme"
+else
+  mkdir -p "$r/theme"
+  cp -R "$p/themes/$theme" "$r/theme/$theme"
+  ln -s "$theme" "$r/theme/current"
+  chmod 755 "$r/theme" "$r/theme/$theme"
+  chsmack -a User::Home "$r/theme" "$r/theme/$theme" "$r/theme/current"
+  for store in "$r/theme/$theme"/*; do
+    chmod 755 "$store"
+    chsmack -a User::Home "$store"
+    for icon in "$store"/*.png; do chmod 644 "$icon"; chsmack -a User::Home "$icon"; done
+  done
+fi
+{icon_overlays}
 for pair in "$p/CompHome.dll:{HOME_DLL}" "$p/CompTerra.dll:{TERRA_DLL}"; do
   source=${{pair%%:*}}
   target=${{pair#*:}}
@@ -200,6 +361,7 @@ done
 
 
 def home_rollback_script() -> str:
+    icon_unmounts = _icon_unmount_lines()
     return f"""#!/bin/sh
 set -eu
 backup={PERSISTENT}/CompTerra.ni.dll.stock
@@ -218,6 +380,7 @@ if test -e "$backup"; then
 else
   test \"$(sha256sum {TERRA_NATIVE} | cut -d' ' -f1)\" = {STOCK_HASHES['CompTerra.ni.dll']}
 fi
+{icon_unmounts}
 for target in {shlex.quote(TERRA_DLL)} {shlex.quote(HOME_DLL)}; do
   if awk -v p="$target" '$2==p{{f=1}}END{{exit !f}}' /proc/mounts; then umount "$target"; fi
 done
@@ -289,11 +452,15 @@ def install_prepared_home(transport: TlsRootTransport, state_directory: Path) ->
         "CompHome.dll": (patched / "CompHome.dll").read_bytes(),
         "CompTerra.dll": (patched / "CompTerra.dll").read_bytes(),
         "banner.png": (PATCHER / "banner.png").read_bytes(),
+        "theme": b"gallery\n",
         "home-apply.sh": home_apply_script().encode("utf-8"),
         "home-rollback.sh": home_rollback_script().encode("utf-8"),
     }
+    payloads.update({f"themes/{name}": data for name, data in theme_assets().items()})
     try:
         for name, data in payloads.items():
+            parent = (stage + "/" + name).rsplit("/", 1)[0]
+            transport.run(f"mkdir -p {shlex.quote(parent)}")
             write_remote_file(transport, f"{stage}/{name}", data)
         checks = "\n".join(
             f"test \"$(sha256sum {shlex.quote(stage + '/' + name)} | cut -d' ' -f1)\" = {shlex.quote(_sha(data))}"
@@ -323,8 +490,16 @@ trap cleanup EXIT
 mv {shlex.quote(stage)} {shlex.quote(PERSISTENT)}
 installed=1
 chmod 700 {PERSISTENT}/home-apply.sh {PERSISTENT}/home-rollback.sh
-chmod 644 {PERSISTENT}/CompHome.dll {PERSISTENT}/CompTerra.dll {PERSISTENT}/banner.png
-chsmack -a _ {PERSISTENT} {PERSISTENT}/CompHome.dll {PERSISTENT}/CompTerra.dll {PERSISTENT}/banner.png
+chmod 644 {PERSISTENT}/CompHome.dll {PERSISTENT}/CompTerra.dll {PERSISTENT}/banner.png {PERSISTENT}/theme
+chsmack -a _ {PERSISTENT} {PERSISTENT}/CompHome.dll {PERSISTENT}/CompTerra.dll {PERSISTENT}/banner.png {PERSISTENT}/theme
+chsmack -a User::Home {PERSISTENT}/themes
+for theme_dir in {PERSISTENT}/themes/*; do
+  chmod 755 "$theme_dir"; chsmack -a User::Home "$theme_dir"
+  for store in "$theme_dir"/*; do
+    chmod 755 "$store"; chsmack -a User::Home "$store"
+    for icon in "$store"/*.png; do chmod 644 "$icon"; chsmack -a User::Home "$icon"; done
+  done
+done
 mv {TERRA_NATIVE} {PERSISTENT}/CompTerra.ni.dll.stock
 native_moved=1
 {PERSISTENT}/home-apply.sh
@@ -354,6 +529,10 @@ def install_home(transport: TlsRootTransport, state_directory: Path, dotnet: str
 
 def inspect_home(transport: TlsRootTransport) -> str:
     expected_rollback = _sha(home_rollback_script().encode("utf-8"))
+    theme_cases = "\n".join(
+        f"  {theme})\n{_theme_hash_checks(PERSISTENT, theme)}\n    ;;" for theme in THEMES
+    )
+    icon_inspection = _icon_inspect_lines()
     command = f"""set -eu
 if test ! -e {PERSISTENT}; then
   for target in {shlex.quote(HOME_DLL)} {shlex.quote(TERRA_DLL)}; do
@@ -370,6 +549,12 @@ test \"$(sha256sum {PERSISTENT}/home-rollback.sh | cut -d' ' -f1)\" = {expected_
 test \"$(sha256sum {PERSISTENT}/CompHome.dll | cut -d' ' -f1)\" = {PATCHED_HASHES['CompHome.dll']}
 test \"$(sha256sum {PERSISTENT}/CompTerra.dll | cut -d' ' -f1)\" = {PATCHED_HASHES['CompTerra.dll']}
 test \"$(sha256sum {PERSISTENT}/banner.png | cut -d' ' -f1)\" = {PATCHER_HASHES['banner.png']}
+theme=$(cat {PERSISTENT}/theme)
+case "$theme" in
+{theme_cases}
+  *) exit 78 ;;
+esac
+{icon_inspection}
 for row in \"{HOME_DLL}:{PATCHED_HASHES['CompHome.dll']}:{STOCK_HASHES['CompHome.dll']}\" \"{TERRA_DLL}:{PATCHED_HASHES['CompTerra.dll']}:{STOCK_HASHES['CompTerra.dll']}\"; do
   target=${{row%%:*}}; rest=${{row#*:}}; patched=${{rest%%:*}}; stock=${{rest#*:}}
   if awk -v p="$target" '$2==p{{f=1}}END{{exit !f}}' /proc/mounts; then
@@ -394,6 +579,61 @@ printf 'HOME_STATE=managed\\n'
     if "HOME_STATE=absent" in output:
         return "absent"
     raise HomeError("Home state inspection returned an unexpected result")
+
+
+def get_home_theme(transport: TlsRootTransport) -> str:
+    if inspect_home(transport) != "managed":
+        raise HomeError("Home themes require an installed managed Home overlay")
+    output = transport.run(
+        f"set -eu; theme=$(cat {PERSISTENT}/theme); "
+        f"case \"$theme\" in {'|'.join(THEMES)}) printf '%s\\n' \"$theme\";; *) exit 78;; esac"
+    ).strip()
+    if output not in THEMES:
+        raise HomeError("Home theme query returned an unexpected result")
+    return output
+
+
+def set_home_theme(transport: TlsRootTransport, theme: str) -> None:
+    if theme not in THEMES:
+        raise HomeError(f"unknown Home theme: {theme}")
+    if inspect_home(transport) != "managed":
+        raise HomeError("Home themes require an installed managed Home overlay")
+    checks = _theme_hash_checks(PERSISTENT, theme)
+    icon_unmounts = _icon_unmount_lines()
+    command = f"""set -eu
+p={PERSISTENT}
+r={RUNTIME}
+{checks}
+previous=$(cat "$p/theme")
+case "$previous" in {'|'.join(THEMES)}) ;; *) exit 78 ;; esac
+restore() {{
+  rc=$?
+  trap - EXIT
+  if test "$rc" -ne 0; then
+    {icon_unmounts}
+    rm -rf -- "$r/theme"
+    printf '%s\\n' "$previous" > "$p/theme"
+    "$p/home-apply.sh" || true
+  fi
+  exit "$rc"
+}}
+trap restore EXIT
+app_launcher -k com.samsung.tv.home.media -u 5001 >/dev/null 2>&1 || true
+app_launcher -k com.samsung.tv.csfs -u 5001 >/dev/null 2>&1 || true
+{icon_unmounts}
+rm -rf -- "$r/theme"
+printf '%s\\n' {shlex.quote(theme)} > "$p/theme.next"
+chmod 644 "$p/theme.next"; chsmack -a _ "$p/theme.next"
+mv "$p/theme.next" "$p/theme"
+"$p/home-apply.sh"
+test "$(cat "$p/theme")" = {shlex.quote(theme)}
+test "$(readlink "$r/theme/current")" = {shlex.quote(theme)}
+trap - EXIT
+printf 'HOME_THEME={theme}\\n'
+"""
+    output = transport.run(command)
+    if f"HOME_THEME={theme}" not in output:
+        raise HomeError("Home theme switch returned an unexpected result")
 
 
 def rollback_home(transport: TlsRootTransport) -> None:

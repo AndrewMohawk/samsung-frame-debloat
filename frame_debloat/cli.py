@@ -33,12 +33,15 @@ from .bootstrap import (
 )
 from .home import (
     HomeError,
+    THEMES,
     cleanup_home_stage,
+    get_home_theme,
     inspect_home,
     install_prepared_home,
     prepare_home,
     preflight_host as home_preflight_host,
     rollback_home,
+    set_home_theme,
 )
 from .transport import TlsRootTransport, TransportError
 
@@ -959,6 +962,34 @@ def execute_full_uninstall(tv_address: str, state_root: Path | None, manifest: d
     print(f"Private local evidence retained at: {directory}")
 
 
+def execute_home_theme(
+    tv_address: str, state_root: Path | None, manifest: dict[str, Any], theme: str
+) -> None:
+    address = private_ipv4(tv_address)
+    directory = state_directory(address, state_root)
+    try:
+        baseline = json.loads((directory / "baseline.json").read_text(encoding="utf-8"))
+        state = json.loads((directory / "install-state.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise DebloatError(f"cannot read install state for Home theme: {exc}") from exc
+    validate_baseline(baseline, manifest)
+    validate_install_state(state, address, directory, manifest)
+    if state["phase"].startswith("uninstall_") or state["phase"] == "uninstalled_verified":
+        raise DebloatError("Home theme selection is unavailable during or after root uninstall")
+    identity = fetch_identity(address, 10)
+    require_runtime_compatible(identity, manifest["target"])
+    require_same_device(identity, state["identity"])
+    transport, transport_directory = local_tls_transport(address, state_root)
+    if transport_directory != directory:
+        raise DebloatError("Home theme transport returned an unexpected state directory")
+    proof = transport.run(preflight_command(manifest["target"]))
+    if "root preflight ok" not in proof:
+        raise DebloatError("Home theme root preflight returned an unexpected result")
+    previous = get_home_theme(transport)
+    set_home_theme(transport, theme)
+    print(f"Home theme changed from {previous} to {theme}.")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="action", required=True)
@@ -983,6 +1014,11 @@ def build_parser() -> argparse.ArgumentParser:
     uninstall.add_argument("--tv", required=True, help="one literal private IPv4 address")
     uninstall.add_argument("--state-root", type=Path)
     uninstall.add_argument("--execute", action="store_true", help="perform the verified root teardown")
+    theme = sub.add_parser("theme", help="switch the managed Home icon theme")
+    theme.add_argument("--tv", required=True, help="use locally generated mTLS credentials for this private IPv4")
+    theme.add_argument("--state-root", type=Path)
+    theme.add_argument("--set", required=True, choices=THEMES, dest="home_theme")
+    theme.add_argument("--apply", action="store_true", help="apply the selected Home theme")
     return parser
 
 
@@ -1011,6 +1047,11 @@ def main(argv: list[str] | None = None) -> int:
         elif args.action == "uninstall":
             with device_transaction_lock(args.tv, args.state_root):
                 execute_full_uninstall(args.tv, args.state_root, manifest)
+        elif args.action == "theme" and not args.apply:
+            print(f"DRY RUN: theme will switch managed Home artwork to {args.home_theme}.")
+        elif args.action == "theme":
+            with device_transaction_lock(args.tv, args.state_root):
+                execute_home_theme(args.tv, args.state_root, manifest, args.home_theme)
         elif args.action == "status":
             address = private_ipv4(args.tv)
             directory = state_directory(address, args.state_root)
