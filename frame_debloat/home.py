@@ -52,7 +52,10 @@ THEME_STORE_IDS = (
     "3201901017640",
     "3201601007625",
 )
-THEME_ARCHIVE_SHA256 = "ffe0d77a6996fb0b7f7a2886b701262b245e3c635ec9a90205fb58006f52d606"
+LIVE_TV_THEME_ASSET = "livetv/i_icon_device_m_tv.svg"
+LIVE_TV_ICON = "/usr/apps/com.samsung.tv.theme-resource/shared/res/VD_ICONS/i_icon_device_m_tv.svg"
+LIVE_TV_STOCK_HASH = "5faec37f2df3c0d42be213d8004066036b6d8cb4d5b807a44f0f5b8b1a71b387"
+THEME_ARCHIVE_SHA256 = "d911df337cf8330d3586da30f010955ec74491167d040674303e208ee39c9bbc"
 ICON_BASE = "/opt/share/webappservice/apps_icon/all"
 STOCK_ICON_HASHES = {
     "3202301029760/152x152.png": "1adfd7059da88061465b81988ec802f633a584c70ce56b9a8c390bf5e42e7e3c",
@@ -91,6 +94,7 @@ def theme_assets() -> dict[str, bytes]:
         for store_id in THEME_STORE_IDS
         for size in ("152x152", "104x104")
     }
+    expected.update(f"{theme}/{LIVE_TV_THEME_ASSET}" for theme in THEMES)
     result: dict[str, bytes] = {}
     with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
         for member in archive.getmembers():
@@ -100,18 +104,31 @@ def theme_assets() -> dict[str, bytes]:
             if extracted is None:
                 raise HomeError("Home theme archive entry could not be read")
             data = extracted.read()
-            size = int(member.name.rsplit("/", 1)[1].split("x", 1)[0])
-            if (
-                len(data) < 24
-                or data[:8] != b"\x89PNG\r\n\x1a\n"
-                or int.from_bytes(data[16:20], "big") != size
-                or int.from_bytes(data[20:24], "big") != size
+            if member.name.endswith(".png"):
+                size = int(member.name.rsplit("/", 1)[1].split("x", 1)[0])
+                if (
+                    len(data) < 24
+                    or data[:8] != b"\x89PNG\r\n\x1a\n"
+                    or int.from_bytes(data[16:20], "big") != size
+                    or int.from_bytes(data[20:24], "big") != size
+                ):
+                    raise HomeError(f"Home theme icon has invalid PNG dimensions: {member.name}")
+            elif (
+                len(data) > 4096
+                or not data.startswith(b'<svg width="64" height="64" viewBox="0 0 64 64"')
+                or not data.rstrip().endswith(b"</svg>")
             ):
-                raise HomeError(f"Home theme icon has invalid PNG dimensions: {member.name}")
+                raise HomeError(f"Home theme Live TV icon is invalid: {member.name}")
             result[member.name] = data
     if set(result) != expected:
         raise HomeError("Home theme archive is incomplete")
     return result
+
+
+def _theme_overlays():
+    for relative, stock_hash in STOCK_ICON_HASHES.items():
+        yield relative, f"{ICON_BASE}/{relative}", stock_hash
+    yield LIVE_TV_THEME_ASSET, LIVE_TV_ICON, LIVE_TV_STOCK_HASH
 
 
 def _theme_hash_checks(prefix: str, theme: str) -> str:
@@ -131,10 +148,9 @@ def _theme_hash_checks(prefix: str, theme: str) -> str:
 def _icon_overlay_lines() -> str:
     assets = theme_assets()
     lines = ["same_inode() { test \"$(stat -c '%d:%i' \"$1\")\" = \"$(stat -c '%d:%i' \"$2\")\"; }"]
-    for relative, stock_hash in STOCK_ICON_HASHES.items():
+    for relative, target, stock_hash in _theme_overlays():
         gallery_hash = _sha(assets[f"gallery/{relative}"])
         cinema_hash = _sha(assets[f"cinema/{relative}"])
-        target = f"{ICON_BASE}/{relative}"
         lines.extend(
             [
                 'case "$theme" in',
@@ -159,8 +175,7 @@ def _icon_overlay_lines() -> str:
 
 def _icon_unmount_lines() -> str:
     lines = []
-    for relative in STOCK_ICON_HASHES:
-        target = f"{ICON_BASE}/{relative}"
+    for relative, target, _ in _theme_overlays():
         lines.append(
             f"target={shlex.quote(target)}; "
             "if awk -v p=\"$target\" '$2==p {f=1} END {exit !f}' /proc/mounts; then umount \"$target\"; fi"
@@ -171,10 +186,9 @@ def _icon_unmount_lines() -> str:
 def _icon_inspect_lines() -> str:
     assets = theme_assets()
     lines = []
-    for relative, stock_hash in STOCK_ICON_HASHES.items():
+    for relative, target, stock_hash in _theme_overlays():
         gallery_hash = _sha(assets[f"gallery/{relative}"])
         cinema_hash = _sha(assets[f"cinema/{relative}"])
-        target = f"{ICON_BASE}/{relative}"
         lines.extend(
             [
                 'case "$theme" in',
@@ -344,7 +358,7 @@ else
   for store in "$r/theme/$theme"/*; do
     chmod 755 "$store"
     chsmack -a User::Home "$store"
-    for icon in "$store"/*.png; do chmod 644 "$icon"; chsmack -a User::Home "$icon"; done
+    for icon in "$store"/*; do chmod 644 "$icon"; chsmack -a User::Home "$icon"; done
   done
 fi
 {icon_overlays}

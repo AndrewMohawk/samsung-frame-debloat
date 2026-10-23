@@ -28,7 +28,7 @@ The complete service and package change list is in [`frame_debloat/manifest.json
 - Reads the exact stock `CompHome.dll` and `CompTerra.dll` from the owner's TV, verifies their firmware hashes, and patches them locally. Samsung assemblies are never shipped in this repository.
 - Replaces the large Home advertising banner with the included landscape image.
 - Keeps the app launcher and Continue Playing row while hiding the verified TV Plus Recommendation and Top Picks rows.
-- Keeps apps visible on entry and includes switchable `gallery` and `cinema` icon treatments for the five tested streaming apps. The Live TV tile remains unchanged.
+- Keeps apps visible on entry and includes switchable `gallery` and `cinema` icon treatments for the five tested streaming apps and Live TV.
 - Moves the exact verified `CompTerra.ni.dll` to a managed backup because that native image otherwise bypasses the patched row filter.
 - Saves the original app, blocker, and mask state for guarded rollback.
 
@@ -101,6 +101,8 @@ Apply either theme through the pinned root transport:
 ```
 
 Theme changes use read-only bind mounts over the verified local icon cache. They do not edit application packages, launcher identities, or launch actions. Each switch verifies the stock or selected icon hashes, records the selected theme, restarts only Home, and restores the previous theme if applying the new one fails.
+
+`gallery` uses distinct full-color service cards with a cool frame. `cinema` uses ivory marks on black cards with bronze frames. Both replace Samsung's small generic Live TV glyph with a larger screen-and-play mark and red live indicator.
 
 ## Status and rollback
 

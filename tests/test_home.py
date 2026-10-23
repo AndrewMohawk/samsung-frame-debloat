@@ -52,11 +52,12 @@ class HomePatchTests(unittest.TestCase):
 
     def test_theme_archive_has_both_complete_icon_sets(self):
         assets = home.theme_assets()
-        self.assertEqual(len(assets), 20)
+        self.assertEqual(len(assets), 22)
         for theme in home.THEMES:
             for store_id in home.THEME_STORE_IDS:
                 for size in ("152x152", "104x104"):
                     self.assertIn(f"{theme}/{store_id}/{size}.png", assets)
+            self.assertIn(f"{theme}/{home.LIVE_TV_THEME_ASSET}", assets)
 
     def test_theme_switch_is_exact_and_restarts_home(self):
         calls = []
@@ -73,6 +74,7 @@ class HomePatchTests(unittest.TestCase):
         self.assertIn('printf \'%s\\n\' cinema > "$p/theme.next"', action)
         self.assertIn('"$p/home-apply.sh"', action)
         self.assertIn("/opt/share/webappservice/apps_icon/all/3201907018807/152x152.png", action)
+        self.assertIn("/usr/apps/com.samsung.tv.theme-resource/shared/res/VD_ICONS/i_icon_device_m_tv.svg", action)
         self.assertIn("app_launcher -k com.samsung.tv.home.media", action)
         self.assertIn("HOME_THEME=cinema", action)
         self.assertNotIn("find ", action)
