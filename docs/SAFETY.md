@@ -23,7 +23,7 @@ Private state is stored under `~/.local/share/samsung-frame-debloat/TV_IP/` by d
 - `bootstrap-state.json`, used only to clean interrupted staging and recover current-boot root without replacing the install journal.
 - `home-stage.json`, the exact random Home upload path used to remove an interrupted pre-commit stage safely.
 - `baseline.json`, containing the original application flags and whether each blocker or mask existed before the run.
-- The owner's original Home assemblies and locally generated patched copies.
+- The owner's original Home assemblies and the locally generated Gallery and Cinema pairs.
 
 Do not publish or share this directory.
 

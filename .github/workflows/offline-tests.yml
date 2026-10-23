@@ -51,6 +51,8 @@ jobs:
               assert "frame_debloat/licenses/ArchiveRoot-UNLICENSE.txt" in names
               assert "frame_debloat/licenses/Mono.Cecil-LICENSE.txt" in names
               assert not any(name.endswith((".key", ".crt")) for name in names)
+              samsung_assemblies = {"CompHome.dll", "CompTerra.dll", "CompTerra.ni.dll"}
+              assert not any(Path(name).name in samsung_assemblies for name in names)
               forbidden = ("baseline.json", "install-state.json", "bootstrap-state.json", "uninstall-receipt.json")
               assert not any(item in name for name in names for item in forbidden)
           PY

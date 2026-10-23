@@ -3,8 +3,10 @@ using Mono.Cecil.Cil;
 using System.Security.Cryptography;
 using System.Text.Json;
 
-if(args.Length!=2) throw new Exception("Expected source and output directories");
-var src=args[0]; var dest=args[1]; Directory.CreateDirectory(dest);
+if(args.Length is < 2 or > 3) throw new Exception("Expected source and output directories and optional gallery|cinema profile");
+var src=args[0]; var dest=args[1]; var profile=args.Length==3?args[2]:"gallery";
+if(profile is not ("gallery" or "cinema")) throw new Exception("Unknown Home profile");
+Directory.CreateDirectory(dest);
 string Sha(string p)=>Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(p))).ToLowerInvariant();
 var report=new List<object>();
 using var resolver=new DefaultAssemblyResolver();
@@ -41,8 +43,26 @@ foreach(var name in new[]{"CompHome.dll","CompTerra.dll"}) {
   if(current2025) foreach(var i in json.Body.Instructions.Where(x=>x.OpCode==OpCodes.Ldstr && x.Operand is string value && value.Contains("/run/frame-owner-home/banner.png"))) i.Operand=((string)i.Operand).Replace("/run/frame-owner-home/banner.png","/run/frame-owner-home-2025/banner.png");
   Replace(Method("CompTopBannerSetUpTileElement","Update"),Instruction.Create(OpCodes.Ldarg_0),Instruction.Create(OpCodes.Call,json),Instruction.Create(OpCodes.Call,uiSet),Instruction.Create(OpCodes.Ret));
   Replace(Method("CompTopBannerSetUpTile","OnSelected"),Instruction.Create(OpCodes.Ret));
-  // Keep Samsung's stock launcher renderer and sizing. The prior 23-unit
-  // override made the application row dominate the screen.
+  // Gallery keeps the application shelf large and first. Cinema restores
+  // Samsung's compact launcher treatment and puts Continue Playing first.
+  var galleryStyle="{\"extension\":{\"layer_type\":\"applist\",\"layer_style\":\"smallcontentnotitle01\",\"layer_height\":33,\"content_height\":23,\"title_height\":0,\"title_gap\":0,\"title_type\":\"none\",\"layer_focus_type\":\"lastposition\",\"description_type\":\"off\",\"focused_scale\":1.16,\"selected_scale\":1.08,\"scroll_type\":\"offset\",\"scroll_offset\":19,\"list_top_padding\":5,\"item_gap\":3,\"expected_width\":23,\"ui_version\":24,\"layer_gap\":3}}";
+  Replace(Method("CompLauncherElement","Update"),Instruction.Create(OpCodes.Ldarg_0),Instruction.Create(OpCodes.Ldstr,galleryStyle),Instruction.Create(OpCodes.Call,uiSet),Instruction.Create(OpCodes.Ret));
+  var launcherLayer=Method("CompLauncherLayerElement","Update");
+  var launcherSizes=launcherLayer.Body.Instructions.Where(x=>x.OpCode==OpCodes.Ldc_I4_S && x.Operand is sbyte b && b==13).ToArray();
+  if(launcherSizes.Length!=2)throw new Exception("Unexpected launcher size IL");
+  foreach(var i in launcherSizes)i.Operand=(sbyte)23;
+  changed.Add(launcherLayer.FullName+": 23 x 23 Gallery tiles");
+  if(profile=="cinema") {
+   var top=Method("CompTopBannerElement","Update");
+   var topStyle=top.Body.Instructions.Single(x=>x.OpCode==OpCodes.Ldstr && x.Operand is string value && value=="topbanner02");
+   topStyle.Operand="topbanner01";
+   Replace(Method("CompLauncherElement","Update"),Instruction.Create(OpCodes.Ldarg_0),Instruction.Create(OpCodes.Ldstr,"{\"extension\":{\"layer_type\":\"applist\",\"layer_style\":\"applist02\"}}"),Instruction.Create(OpCodes.Call,uiSet),Instruction.Create(OpCodes.Ret));
+   var largeSizes=launcherLayer.Body.Instructions.Where(x=>x.OpCode==OpCodes.Ldc_I4_S && x.Operand is sbyte b && b==23).ToArray();
+   if(largeSizes.Length!=2)throw new Exception("Unexpected Gallery launcher size IL");
+   foreach(var i in largeSizes)i.Operand=(sbyte)13;
+   changed.Add(top.FullName+": compact Cinema banner");
+   changed.Add(launcherLayer.FullName+": 13 x 13 Cinema tiles");
+  }
 
  } else {
   var cb=m.GetType("ContentsBrowser.CBConfig");
@@ -60,14 +80,21 @@ foreach(var name in new[]{"CompHome.dll","CompTerra.dll"}) {
   il.Emit(OpCodes.Ldarg_0);il.Emit(OpCodes.Brfalse,end);
   il.Emit(OpCodes.Ldarg_1);il.Emit(OpCodes.Ldstr,"ForYou");il.Emit(OpCodes.Call,eq);il.Emit(OpCodes.Brfalse,end);
   var contains=Member("Contains",1);var clear=Member("Clear",0);var add=Member("Add",1);
-  var appVar=new VariableDefinition(m.TypeSystem.Boolean);var cwVar=new VariableDefinition(m.TypeSystem.Boolean);
-  f.Body.Variables.Add(appVar);f.Body.Variables.Add(cwVar);f.Body.InitLocals=true;
-  il.Emit(OpCodes.Ldarg_0);il.Emit(OpCodes.Ldstr,"d/launcher");il.Emit(OpCodes.Callvirt,contains);il.Emit(OpCodes.Stloc,appVar);
-  il.Emit(OpCodes.Ldarg_0);il.Emit(OpCodes.Ldstr,"d/continuewatchrow");il.Emit(OpCodes.Callvirt,contains);il.Emit(OpCodes.Stloc,cwVar);
-  il.Emit(OpCodes.Ldarg_0);il.Emit(OpCodes.Callvirt,clear);
-  foreach(var pair in new[]{(appVar,"d/launcher"),(cwVar,"d/continuewatchrow")}) {
-   var next=Instruction.Create(OpCodes.Nop);il.Emit(OpCodes.Ldloc,pair.Item1);il.Emit(OpCodes.Brfalse,next);
-   il.Emit(OpCodes.Ldarg_0);il.Emit(OpCodes.Ldstr,pair.Item2);il.Emit(OpCodes.Callvirt,add);il.Append(next);
+  if(profile=="cinema") {
+   il.Emit(OpCodes.Ldarg_0);il.Emit(OpCodes.Callvirt,clear);
+   foreach(var row in new[]{"d/continuewatchrow","d/launcher"}) {
+    il.Emit(OpCodes.Ldarg_0);il.Emit(OpCodes.Ldstr,row);il.Emit(OpCodes.Callvirt,add);
+   }
+  } else {
+   var appVar=new VariableDefinition(m.TypeSystem.Boolean);var cwVar=new VariableDefinition(m.TypeSystem.Boolean);
+   f.Body.Variables.Add(appVar);f.Body.Variables.Add(cwVar);f.Body.InitLocals=true;
+   il.Emit(OpCodes.Ldarg_0);il.Emit(OpCodes.Ldstr,"d/launcher");il.Emit(OpCodes.Callvirt,contains);il.Emit(OpCodes.Stloc,appVar);
+   il.Emit(OpCodes.Ldarg_0);il.Emit(OpCodes.Ldstr,"d/continuewatchrow");il.Emit(OpCodes.Callvirt,contains);il.Emit(OpCodes.Stloc,cwVar);
+   il.Emit(OpCodes.Ldarg_0);il.Emit(OpCodes.Callvirt,clear);
+   foreach(var pair in new[]{(appVar,"d/launcher"),(cwVar,"d/continuewatchrow")}) {
+    var next=Instruction.Create(OpCodes.Nop);il.Emit(OpCodes.Ldloc,pair.Item1);il.Emit(OpCodes.Brfalse,next);
+    il.Emit(OpCodes.Ldarg_0);il.Emit(OpCodes.Ldstr,pair.Item2);il.Emit(OpCodes.Callvirt,add);il.Append(next);
+   }
   }
   il.Append(end);il.Emit(OpCodes.Ret);
   var rets=original.Body.Instructions.Where(x=>x.OpCode==OpCodes.Ret).ToArray();
@@ -79,13 +106,21 @@ foreach(var name in new[]{"CompHome.dll","CompTerra.dll"}) {
   changed.Add(original.FullName+": filter the completed ForYou layout only");
   changed.Add(f.FullName+": only launcher and existing Continue Watching; omit recommendation and sponsored rows");
  }
+ var mvidSeed=profile=="cinema" && current2025
+  ? (name=="CompHome.dll"?"b7f37e47da6058fbc80ad763de99518db7bda0a27814043a9f92fce11dbd073d":"ae9d9b5c3e7d0da0a933a9764aead1f80ba0e37a982752493cf3dc11b2ce9bc4")+":cinema-native-v4"
+  : Sha(source)+":frame-home-2025-v1:"+name;
  m.Mvid=current2025
-  ? new Guid(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(Sha(source)+(name=="CompHome.dll"?":frame-home-2025-v2:":":frame-home-2025-v1:")+name))[..16])
+  ? new Guid(SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(mvidSeed))[..16])
   : Guid.NewGuid();
  m.Write(output);
+ if(profile=="cinema" && current2025 && name=="CompHome.dll") {
+  var normalized=output+".normalized";
+  using(var reread=ModuleDefinition.ReadModule(output,new ReaderParameters{AssemblyResolver=resolver})) reread.Write(normalized);
+  File.Move(normalized,output,true);
+ }
  using var verify=ModuleDefinition.ReadModule(output);
  if(verify.AssemblyReferences.Any(a=>a.Name=="Mono.Cecil"))throw new Exception("Unexpected new runtime dependency");
- report.Add(new {name,source_sha256=Sha(source),patched_sha256=Sha(output),mvid=verify.Mvid,changed});
+ report.Add(new {profile,name,source_sha256=Sha(source),patched_sha256=Sha(output),mvid=verify.Mvid,changed});
 }
 File.WriteAllText(Path.Combine(dest,"patch-manifest.json"),JsonSerializer.Serialize(report,new JsonSerializerOptions{WriteIndented=true}));
 Console.WriteLine(File.ReadAllText(Path.Combine(dest,"patch-manifest.json")));

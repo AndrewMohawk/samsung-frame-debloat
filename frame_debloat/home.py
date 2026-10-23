@@ -21,7 +21,8 @@ PATCHER = Path(__file__).resolve().parent / "home_patcher"
 THEME_ARCHIVE = Path(__file__).resolve().parent / "home_themes.tar.gz"
 PERSISTENT = "/opt/frame-managed-home-2025"
 RUNTIME = "/run/frame-owner-home-2025"
-HOME_DLL = "/usr/apps/com.samsung.tv.coba.newhome/shared/res/CompHome.dll"
+HOME_DLL = "/opt/usr/apps/com.samsung.tv.coba.newhome/shared/res/CompHome.dll"
+LEGACY_HOME_DLL = "/usr/apps/com.samsung.tv.coba.newhome/shared/res/CompHome.dll"
 TERRA_DLL = "/opt/usr/apps/com.samsung.tv.ContentsBrowser/shared/res/CompTerra.dll"
 TERRA_NATIVE = "/opt/usr/apps/com.samsung.tv.ContentsBrowser/shared/res/CompTerra.ni.dll"
 STOCK_HASHES = {
@@ -29,10 +30,21 @@ STOCK_HASHES = {
     "CompTerra.dll": "b05655edcc7de8557e306cb980d4098ae2a1f79db69b0b215b2dfafc7b7fe9f1",
     "CompTerra.ni.dll": "9f53a6e099af96b7f69413fd7e2413c70bb9eaaef5222a4c035f68187d8987ec",
 }
-PATCHED_HASHES = {
+THEME_PATCHED_HASHES = {
+    "gallery": {
+        "CompHome.dll": "b7f37e47da6058fbc80ad763de99518db7bda0a27814043a9f92fce11dbd073d",
+        "CompTerra.dll": "ae9d9b5c3e7d0da0a933a9764aead1f80ba0e37a982752493cf3dc11b2ce9bc4",
+    },
+    "cinema": {
+        "CompHome.dll": "848c56476023dd1c586b74280e2c0b5ee2deae65f0e3f692c43fbbfc5f2f45df",
+        "CompTerra.dll": "ea0fcd7679275bb329e1163d3143140f3230fc565f88b1e0c39652a342ea69eb",
+    },
+}
+LEGACY_PATCHED_HASHES = {
     "CompHome.dll": "113515e6cb671a3421abe07d00ea0ac4ab03ea8be493db04f634756ea6076ce6",
     "CompTerra.dll": "ae9d9b5c3e7d0da0a933a9764aead1f80ba0e37a982752493cf3dc11b2ce9bc4",
 }
+LEGACY_ROLLBACK_SHA256 = "8887ef63866631eec82aabd654fe20110eb3091fe24a6ebf0cb29ca1029782e2"
 PATCHER_HASHES = {
     "Mono.Cecil.Mdb.dll": "28cb367972bdc1cd43e4006306af2fd96d37f4ed4b239ee90e1dc7237a93af7f",
     "Mono.Cecil.Pdb.dll": "a332332633fbcb20e8d50e49b4db7bd1557721417122cf0c5f4c42f2332391d0",
@@ -40,7 +52,7 @@ PATCHER_HASHES = {
     "Mono.Cecil.dll": "831dca77470d85cb6ffbea3072daa7a3df5b7c9fcfd9c3f43674a9be99d4bfcf",
     "OwnerBanner.dll": "647f1b87040252c2173ba6b298115c1ef886139d0f801cfcccff0325566ffc45",
     "Patcher.deps.json": "80b2607b5589dd1db84bce20f810581da2a957065e370573b857a5fb29a58a1d",
-    "Patcher.dll": "0b58e74cde7fda5af1582fd9cbd41006584b7bc469f195ef7984576478a740c8",
+    "Patcher.dll": "2462cde916347c6cb723fe1a5cc37151eddf43da14ad3b58fb737b0444f5e515",
     "Patcher.runtimeconfig.json": "97c9700542b659150b230c3578b29530fd76ab01ec66a92cd16945e0245713df",
     "banner.png": "b76aa0941ca6f3ef2d62607331edb44d02c68f3999e8fec13104b8b09c3e20f8",
 }
@@ -143,6 +155,48 @@ def _theme_hash_checks(prefix: str, theme: str) -> str:
             f'test "$(sha256sum {target} | cut -d\' \' -f1)" = {_sha(data)}'
         )
     return "\n".join(lines)
+
+
+def _assembly_hash_checks(prefix: str, theme: str) -> str:
+    return "\n".join(
+        f'test "$(sha256sum {prefix}/assemblies/{theme}/{name} | cut -d\' \' -f1)" = {expected}'
+        for name, expected in THEME_PATCHED_HASHES[theme].items()
+    )
+
+
+def _assembly_overlay_lines() -> str:
+    targets = {"CompHome.dll": HOME_DLL, "CompTerra.dll": TERRA_DLL}
+    lines = []
+    for name, target in targets.items():
+        lines.extend(
+            [
+                'case "$theme" in',
+                f"  gallery) expected={THEME_PATCHED_HASHES['gallery'][name]} ;;",
+                f"  cinema) expected={THEME_PATCHED_HASHES['cinema'][name]} ;;",
+                "esac",
+                f'source="$p/assemblies/$theme/{name}"',
+                f'target={shlex.quote(target)}',
+                'if awk -v p="$target" \'$2==p {f=1} END {exit !f}\' /proc/mounts; then',
+                '  test "$(sha256sum "$target" | cut -d\' \' -f1)" = "$expected"',
+                '  awk -v p="$target" \'$2==p && $4 ~ /(^|,)ro(,|$)/ {f=1} END {exit !f}\' /proc/mounts',
+                '  same_inode "$source" "$target"',
+                "else",
+                f'  test "$(sha256sum "$target" | cut -d\' \' -f1)" = {STOCK_HASHES[name]}',
+                '  mount --bind "$source" "$target"',
+                '  mount -o remount,bind,ro,nosuid,nodev "$target"',
+                '  test "$(sha256sum "$target" | cut -d\' \' -f1)" = "$expected"',
+                '  same_inode "$source" "$target"',
+                "fi",
+            ]
+        )
+    return "\n".join(lines)
+
+
+def _assembly_unmount_lines() -> str:
+    return "\n".join(
+        f'target={shlex.quote(target)}; if awk -v p="$target" \'$2==p {{f=1}} END {{exit !f}}\' /proc/mounts; then umount "$target"; fi'
+        for target in (TERRA_DLL, HOME_DLL)
+    )
 
 
 def _icon_overlay_lines() -> str:
@@ -328,15 +382,15 @@ app_launcher -s com.samsung.tv.home.media -u 5001
 
 def home_apply_script() -> str:
     theme_cases = "\n".join(
-        f"  {theme})\n{_theme_hash_checks('$p', theme)}\n    ;;" for theme in THEMES
+        f"  {theme})\n{_theme_hash_checks('$p', theme)}\n{_assembly_hash_checks('$p', theme)}\n    ;;"
+        for theme in THEMES
     )
     icon_overlays = _icon_overlay_lines()
+    assembly_overlays = _assembly_overlay_lines()
     return f"""#!/bin/sh
 set -eu
 p={PERSISTENT}
 r={RUNTIME}
-test \"$(sha256sum $p/CompHome.dll | cut -d' ' -f1)\" = {PATCHED_HASHES['CompHome.dll']}
-test \"$(sha256sum $p/CompTerra.dll | cut -d' ' -f1)\" = {PATCHED_HASHES['CompTerra.dll']}
 test \"$(sha256sum $p/banner.png | cut -d' ' -f1)\" = {PATCHER_HASHES['banner.png']}
 theme=$(cat "$p/theme")
 case "$theme" in
@@ -362,24 +416,27 @@ else
   done
 fi
 {icon_overlays}
-for pair in "$p/CompHome.dll:{HOME_DLL}" "$p/CompTerra.dll:{TERRA_DLL}"; do
-  source=${{pair%%:*}}
-  target=${{pair#*:}}
-  if ! awk -v p="$target" '$2==p{{f=1}}END{{exit !f}}' /proc/mounts; then
-    mount --bind "$source" "$target"
-    mount -o remount,bind,ro "$target"
-  fi
-done
+{assembly_overlays}
 {_restart_home()}printf 'home overlay active\\n'
 """
 
 
 def home_rollback_script() -> str:
     icon_unmounts = _icon_unmount_lines()
+    assembly_unmounts = _assembly_unmount_lines()
+    theme_cases = "\n".join(
+        f"  {theme}) home_hash={hashes['CompHome.dll']}; terra_hash={hashes['CompTerra.dll']} ;;"
+        for theme, hashes in THEME_PATCHED_HASHES.items()
+    )
     return f"""#!/bin/sh
 set -eu
 backup={PERSISTENT}/CompTerra.ni.dll.stock
-for row in \"{HOME_DLL}:{PATCHED_HASHES['CompHome.dll']}:{STOCK_HASHES['CompHome.dll']}\" \"{TERRA_DLL}:{PATCHED_HASHES['CompTerra.dll']}:{STOCK_HASHES['CompTerra.dll']}\"; do
+theme=$(cat {PERSISTENT}/theme)
+case "$theme" in
+{theme_cases}
+  *) exit 78 ;;
+esac
+for row in \"{HOME_DLL}:$home_hash:{STOCK_HASHES['CompHome.dll']}\" \"{TERRA_DLL}:$terra_hash:{STOCK_HASHES['CompTerra.dll']}\"; do
   target=${{row%%:*}}; rest=${{row#*:}}; patched=${{rest%%:*}}; stock=${{rest#*:}}
   if awk -v p="$target" '$2==p{{f=1}}END{{exit !f}}' /proc/mounts; then
     test \"$(sha256sum "$target" | cut -d' ' -f1)\" = "$patched"
@@ -395,11 +452,50 @@ else
   test \"$(sha256sum {TERRA_NATIVE} | cut -d' ' -f1)\" = {STOCK_HASHES['CompTerra.ni.dll']}
 fi
 {icon_unmounts}
-for target in {shlex.quote(TERRA_DLL)} {shlex.quote(HOME_DLL)}; do
-  if awk -v p="$target" '$2==p{{f=1}}END{{exit !f}}' /proc/mounts; then umount "$target"; fi
-done
+{assembly_unmounts}
 if test -e "$backup"; then mv "$backup" {TERRA_NATIVE}; fi
 {_restart_home()}printf 'home overlay rolled back\\n'
+"""
+
+
+def legacy_home_rollback_script() -> str:
+    """Return a guarded rollback for the previous managed directory format."""
+    icon_unmounts = _icon_unmount_lines()
+    return f"""#!/bin/sh
+set -eu
+backup={PERSISTENT}/CompTerra.ni.dll.stock
+test \"$(sha256sum {PERSISTENT}/CompHome.dll | cut -d' ' -f1)\" = {LEGACY_PATCHED_HASHES['CompHome.dll']}
+test \"$(sha256sum {PERSISTENT}/CompTerra.dll | cut -d' ' -f1)\" = {LEGACY_PATCHED_HASHES['CompTerra.dll']}
+mounted=
+for candidate in {shlex.quote(HOME_DLL)} {shlex.quote(LEGACY_HOME_DLL)}; do
+  if awk -v p=\"$candidate\" '$2==p{{f=1}}END{{exit !f}}' /proc/mounts; then
+    test -z \"$mounted\"
+    mounted=$candidate
+  fi
+done
+if test -n \"$mounted\"; then
+  test \"$(sha256sum \"$mounted\" | cut -d' ' -f1)\" = {LEGACY_PATCHED_HASHES['CompHome.dll']}
+  awk -v p=\"$mounted\" '$2==p && $4 ~ /(^|,)ro(,|$)/{{f=1}}END{{exit !f}}' /proc/mounts
+else
+  test \"$(sha256sum {HOME_DLL} | cut -d' ' -f1)\" = {STOCK_HASHES['CompHome.dll']}
+fi
+if awk -v p={shlex.quote(TERRA_DLL)} '$2==p{{f=1}}END{{exit !f}}' /proc/mounts; then
+  test \"$(sha256sum {TERRA_DLL} | cut -d' ' -f1)\" = {LEGACY_PATCHED_HASHES['CompTerra.dll']}
+  awk -v p={shlex.quote(TERRA_DLL)} '$2==p && $4 ~ /(^|,)ro(,|$)/{{f=1}}END{{exit !f}}' /proc/mounts
+else
+  test \"$(sha256sum {TERRA_DLL} | cut -d' ' -f1)\" = {STOCK_HASHES['CompTerra.dll']}
+fi
+if test -e \"$backup\"; then
+  test ! -e {TERRA_NATIVE}
+  test \"$(sha256sum \"$backup\" | cut -d' ' -f1)\" = {STOCK_HASHES['CompTerra.ni.dll']}
+else
+  test \"$(sha256sum {TERRA_NATIVE} | cut -d' ' -f1)\" = {STOCK_HASHES['CompTerra.ni.dll']}
+fi
+{icon_unmounts}
+if awk -v p={shlex.quote(TERRA_DLL)} '$2==p{{f=1}}END{{exit !f}}' /proc/mounts; then umount {shlex.quote(TERRA_DLL)}; fi
+if test -n \"$mounted\"; then umount \"$mounted\"; fi
+if test -e \"$backup\"; then mv \"$backup\" {TERRA_NATIVE}; fi
+{_restart_home()}printf 'legacy home overlay rolled back\\n'
 """
 
 
@@ -427,16 +523,21 @@ def prepare_home(transport: TlsRootTransport, state_directory: Path, dotnet: str
             stream.write(data)
 
     try:
-        subprocess.run(
-            [executable, str(PATCHER / "Patcher.dll"), str(source), str(patched)],
-            cwd=PATCHER,
-            check=True,
-        )
+        patcher_environment = os.environ.copy()
+        patcher_environment["DOTNET_ROLL_FORWARD"] = "Major"
+        for theme in THEMES:
+            subprocess.run(
+                [executable, str(PATCHER / "Patcher.dll"), str(source), str(patched / theme), theme],
+                cwd=PATCHER,
+                env=patcher_environment,
+                check=True,
+            )
     except subprocess.CalledProcessError as exc:
         raise HomeError("the exact Home patcher failed") from exc
-    for name, expected in PATCHED_HASHES.items():
-        if _sha((patched / name).read_bytes()) != expected:
-            raise HomeError(f"patched Home assembly hash mismatch: {name}")
+    for theme, hashes in THEME_PATCHED_HASHES.items():
+        for name, expected in hashes.items():
+            if _sha((patched / theme / name).read_bytes()) != expected:
+                raise HomeError(f"patched {theme} Home assembly hash mismatch: {name}")
 
     target_check = f"""set -eu
 test ! -e {shlex.quote(PERSISTENT)}
@@ -456,20 +557,26 @@ def install_prepared_home(transport: TlsRootTransport, state_directory: Path) ->
     for name in ("CompHome.dll", "CompTerra.dll"):
         if not (source / name).is_file() or _sha((source / name).read_bytes()) != STOCK_HASHES[name]:
             raise HomeError(f"prepared stock Home assembly hash mismatch: {name}")
-        if not (patched / name).is_file() or _sha((patched / name).read_bytes()) != PATCHED_HASHES[name]:
-            raise HomeError(f"prepared patched Home assembly hash mismatch: {name}")
+        for theme in THEMES:
+            if not (patched / theme / name).is_file() or _sha((patched / theme / name).read_bytes()) != THEME_PATCHED_HASHES[theme][name]:
+                raise HomeError(f"prepared {theme} Home assembly hash mismatch: {name}")
 
     stage = f"/opt/frame-debloat-home-stage-{secrets.token_hex(6)}"
     _home_stage_journal(state_directory, stage, False)
     transport.run(f"set -eu; test ! -e {shlex.quote(PERSISTENT)}; mkdir -m 700 {shlex.quote(stage)}")
     payloads = {
-        "CompHome.dll": (patched / "CompHome.dll").read_bytes(),
-        "CompTerra.dll": (patched / "CompTerra.dll").read_bytes(),
         "banner.png": (PATCHER / "banner.png").read_bytes(),
         "theme": b"gallery\n",
         "home-apply.sh": home_apply_script().encode("utf-8"),
         "home-rollback.sh": home_rollback_script().encode("utf-8"),
     }
+    payloads.update(
+        {
+            f"assemblies/{theme}/{name}": (patched / theme / name).read_bytes()
+            for theme in THEMES
+            for name in ("CompHome.dll", "CompTerra.dll")
+        }
+    )
     payloads.update({f"themes/{name}": data for name, data in theme_assets().items()})
     try:
         for name, data in payloads.items():
@@ -489,6 +596,8 @@ cleanup() {{
   rc=$?
   trap - EXIT
   if test "$rc" -ne 0; then
+    set +e
+{_icon_unmount_lines()}
     for target in {shlex.quote(TERRA_DLL)} {shlex.quote(HOME_DLL)}; do
       if awk -v p="$target" '$2==p{{f=1}}END{{exit !f}}' /proc/mounts; then umount "$target" || true; fi
     done
@@ -504,8 +613,8 @@ trap cleanup EXIT
 mv {shlex.quote(stage)} {shlex.quote(PERSISTENT)}
 installed=1
 chmod 700 {PERSISTENT}/home-apply.sh {PERSISTENT}/home-rollback.sh
-chmod 644 {PERSISTENT}/CompHome.dll {PERSISTENT}/CompTerra.dll {PERSISTENT}/banner.png {PERSISTENT}/theme
-chsmack -a _ {PERSISTENT} {PERSISTENT}/CompHome.dll {PERSISTENT}/CompTerra.dll {PERSISTENT}/banner.png {PERSISTENT}/theme
+chmod 644 {PERSISTENT}/banner.png {PERSISTENT}/theme {PERSISTENT}/assemblies/*/*.dll
+chsmack -a _ {PERSISTENT} {PERSISTENT}/banner.png {PERSISTENT}/theme {PERSISTENT}/assemblies {PERSISTENT}/assemblies/* {PERSISTENT}/assemblies/*/*.dll
 chsmack -a User::Home {PERSISTENT}/themes
 for theme_dir in {PERSISTENT}/themes/*; do
   chmod 755 "$theme_dir"; chsmack -a User::Home "$theme_dir"
@@ -516,9 +625,9 @@ for theme_dir in {PERSISTENT}/themes/*; do
 done
 mv {TERRA_NATIVE} {PERSISTENT}/CompTerra.ni.dll.stock
 native_moved=1
-{PERSISTENT}/home-apply.sh
-test \"$(sha256sum {HOME_DLL} | cut -d' ' -f1)\" = {PATCHED_HASHES['CompHome.dll']}
-test \"$(sha256sum {TERRA_DLL} | cut -d' ' -f1)\" = {PATCHED_HASHES['CompTerra.dll']}
+/bin/cat {PERSISTENT}/home-apply.sh | /bin/sh
+test \"$(sha256sum {HOME_DLL} | cut -d' ' -f1)\" = {THEME_PATCHED_HASHES['gallery']['CompHome.dll']}
+test \"$(sha256sum {TERRA_DLL} | cut -d' ' -f1)\" = {THEME_PATCHED_HASHES['gallery']['CompTerra.dll']}
 test ! -e {TERRA_NATIVE}
 trap - EXIT
 printf 'Home overlay postconditions verified\\n'
@@ -544,7 +653,13 @@ def install_home(transport: TlsRootTransport, state_directory: Path, dotnet: str
 def inspect_home(transport: TlsRootTransport) -> str:
     expected_rollback = _sha(home_rollback_script().encode("utf-8"))
     theme_cases = "\n".join(
-        f"  {theme})\n{_theme_hash_checks(PERSISTENT, theme)}\n    ;;" for theme in THEMES
+        f"  {theme})\n{_theme_hash_checks(PERSISTENT, theme)}\n{_assembly_hash_checks(PERSISTENT, theme)}\n"
+        f"    home_hash={THEME_PATCHED_HASHES[theme]['CompHome.dll']}; terra_hash={THEME_PATCHED_HASHES[theme]['CompTerra.dll']}\n    ;;"
+        for theme in THEMES
+    )
+    legacy_theme_cases = "\n".join(
+        f"  {theme})\n{_theme_hash_checks(PERSISTENT, theme)}\n    ;;"
+        for theme in THEMES
     )
     icon_inspection = _icon_inspect_lines()
     command = f"""set -eu
@@ -559,9 +674,47 @@ if test ! -e {PERSISTENT}; then
   printf 'HOME_STATE=absent\\n'
   exit 0
 fi
+if test ! -d {PERSISTENT}/assemblies; then
+  test \"$(sha256sum {PERSISTENT}/home-rollback.sh | cut -d' ' -f1)\" = {LEGACY_ROLLBACK_SHA256}
+  test \"$(sha256sum {PERSISTENT}/CompHome.dll | cut -d' ' -f1)\" = {LEGACY_PATCHED_HASHES['CompHome.dll']}
+  test \"$(sha256sum {PERSISTENT}/CompTerra.dll | cut -d' ' -f1)\" = {LEGACY_PATCHED_HASHES['CompTerra.dll']}
+  test \"$(sha256sum {PERSISTENT}/banner.png | cut -d' ' -f1)\" = {PATCHER_HASHES['banner.png']}
+  theme=$(cat {PERSISTENT}/theme)
+  case \"$theme\" in
+{legacy_theme_cases}
+    *) exit 78 ;;
+  esac
+{icon_inspection}
+  mounted=
+  for candidate in {shlex.quote(HOME_DLL)} {shlex.quote(LEGACY_HOME_DLL)}; do
+    if awk -v p=\"$candidate\" '$2==p{{f=1}}END{{exit !f}}' /proc/mounts; then
+      test -z \"$mounted\"
+      mounted=$candidate
+    fi
+  done
+  if test -n \"$mounted\"; then
+    test \"$(sha256sum \"$mounted\" | cut -d' ' -f1)\" = {LEGACY_PATCHED_HASHES['CompHome.dll']}
+    awk -v p=\"$mounted\" '$2==p && $4 ~ /(^|,)ro(,|$)/{{f=1}}END{{exit !f}}' /proc/mounts
+  else
+    test \"$(sha256sum {HOME_DLL} | cut -d' ' -f1)\" = {STOCK_HASHES['CompHome.dll']}
+  fi
+  if awk -v p={shlex.quote(TERRA_DLL)} '$2==p{{f=1}}END{{exit !f}}' /proc/mounts; then
+    test \"$(sha256sum {TERRA_DLL} | cut -d' ' -f1)\" = {LEGACY_PATCHED_HASHES['CompTerra.dll']}
+    awk -v p={shlex.quote(TERRA_DLL)} '$2==p && $4 ~ /(^|,)ro(,|$)/{{f=1}}END{{exit !f}}' /proc/mounts
+  else
+    test \"$(sha256sum {TERRA_DLL} | cut -d' ' -f1)\" = {STOCK_HASHES['CompTerra.dll']}
+  fi
+  backup={PERSISTENT}/CompTerra.ni.dll.stock
+  if test -e \"$backup\"; then
+    test ! -e {TERRA_NATIVE}
+    test \"$(sha256sum \"$backup\" | cut -d' ' -f1)\" = {STOCK_HASHES['CompTerra.ni.dll']}
+  else
+    test \"$(sha256sum {TERRA_NATIVE} | cut -d' ' -f1)\" = {STOCK_HASHES['CompTerra.ni.dll']}
+  fi
+  printf 'HOME_STATE=legacy\\n'
+  exit 0
+fi
 test \"$(sha256sum {PERSISTENT}/home-rollback.sh | cut -d' ' -f1)\" = {expected_rollback}
-test \"$(sha256sum {PERSISTENT}/CompHome.dll | cut -d' ' -f1)\" = {PATCHED_HASHES['CompHome.dll']}
-test \"$(sha256sum {PERSISTENT}/CompTerra.dll | cut -d' ' -f1)\" = {PATCHED_HASHES['CompTerra.dll']}
 test \"$(sha256sum {PERSISTENT}/banner.png | cut -d' ' -f1)\" = {PATCHER_HASHES['banner.png']}
 theme=$(cat {PERSISTENT}/theme)
 case "$theme" in
@@ -569,11 +722,13 @@ case "$theme" in
   *) exit 78 ;;
 esac
 {icon_inspection}
-for row in \"{HOME_DLL}:{PATCHED_HASHES['CompHome.dll']}:{STOCK_HASHES['CompHome.dll']}\" \"{TERRA_DLL}:{PATCHED_HASHES['CompTerra.dll']}:{STOCK_HASHES['CompTerra.dll']}\"; do
+for row in \"{HOME_DLL}:$home_hash:{STOCK_HASHES['CompHome.dll']}:{PERSISTENT}/assemblies/$theme/CompHome.dll\" \"{TERRA_DLL}:$terra_hash:{STOCK_HASHES['CompTerra.dll']}:{PERSISTENT}/assemblies/$theme/CompTerra.dll\"; do
   target=${{row%%:*}}; rest=${{row#*:}}; patched=${{rest%%:*}}; stock=${{rest#*:}}
+  stock=${{stock%%:*}}; source=${{row##*:}}
   if awk -v p="$target" '$2==p{{f=1}}END{{exit !f}}' /proc/mounts; then
     test \"$(sha256sum "$target" | cut -d' ' -f1)\" = "$patched"
     awk -v p="$target" '$2==p && $4 ~ /(^|,)ro(,|$)/{{f=1}}END{{exit !f}}' /proc/mounts
+    test "$(stat -c '%d:%i' "$source")" = "$(stat -c '%d:%i' "$target")"
   else
     test \"$(sha256sum "$target" | cut -d' ' -f1)\" = "$stock"
   fi
@@ -592,11 +747,16 @@ printf 'HOME_STATE=managed\\n'
         return "managed"
     if "HOME_STATE=absent" in output:
         return "absent"
+    if "HOME_STATE=legacy" in output:
+        return "legacy"
     raise HomeError("Home state inspection returned an unexpected result")
 
 
 def get_home_theme(transport: TlsRootTransport) -> str:
-    if inspect_home(transport) != "managed":
+    state = inspect_home(transport)
+    if state == "legacy":
+        raise HomeError("legacy Home overlay must be rolled back and reinstalled before theme switching")
+    if state != "managed":
         raise HomeError("Home themes require an installed managed Home overlay")
     output = transport.run(
         f"set -eu; theme=$(cat {PERSISTENT}/theme); "
@@ -610,24 +770,39 @@ def get_home_theme(transport: TlsRootTransport) -> str:
 def set_home_theme(transport: TlsRootTransport, theme: str) -> None:
     if theme not in THEMES:
         raise HomeError(f"unknown Home theme: {theme}")
-    if inspect_home(transport) != "managed":
+    state = inspect_home(transport)
+    if state == "legacy":
+        raise HomeError("legacy Home overlay must be rolled back and reinstalled before theme switching")
+    if state != "managed":
         raise HomeError("Home themes require an installed managed Home overlay")
     checks = _theme_hash_checks(PERSISTENT, theme)
+    assembly_checks = _assembly_hash_checks(PERSISTENT, theme)
     icon_unmounts = _icon_unmount_lines()
+    assembly_unmounts = _assembly_unmount_lines()
+    expected_home = THEME_PATCHED_HASHES[theme]["CompHome.dll"]
+    expected_terra = THEME_PATCHED_HASHES[theme]["CompTerra.dll"]
     command = f"""set -eu
 p={PERSISTENT}
 r={RUNTIME}
 {checks}
+{assembly_checks}
 previous=$(cat "$p/theme")
 case "$previous" in {'|'.join(THEMES)}) ;; *) exit 78 ;; esac
 restore() {{
   rc=$?
   trap - EXIT
   if test "$rc" -ne 0; then
+    set +e
     {icon_unmounts}
+    {assembly_unmounts}
     rm -rf -- "$r/theme"
-    printf '%s\\n' "$previous" > "$p/theme"
-    "$p/home-apply.sh" || true
+    printf '%s\\n' "$previous" > "$p/theme.restore"
+    chmod 644 "$p/theme.restore"; chsmack -a _ "$p/theme.restore"
+    mv "$p/theme.restore" "$p/theme"
+    /bin/cat "$p/home-apply.sh" | /bin/sh
+    restored=$?
+    set -e
+    test "$restored" -eq 0 || exit 97
   fi
   exit "$rc"
 }}
@@ -635,13 +810,16 @@ trap restore EXIT
 app_launcher -k com.samsung.tv.home.media -u 5001 >/dev/null 2>&1 || true
 app_launcher -k com.samsung.tv.csfs -u 5001 >/dev/null 2>&1 || true
 {icon_unmounts}
+{assembly_unmounts}
 rm -rf -- "$r/theme"
 printf '%s\\n' {shlex.quote(theme)} > "$p/theme.next"
 chmod 644 "$p/theme.next"; chsmack -a _ "$p/theme.next"
 mv "$p/theme.next" "$p/theme"
-"$p/home-apply.sh"
+/bin/cat "$p/home-apply.sh" | /bin/sh
 test "$(cat "$p/theme")" = {shlex.quote(theme)}
 test "$(readlink "$r/theme/current")" = {shlex.quote(theme)}
+test "$(sha256sum {HOME_DLL} | cut -d' ' -f1)" = {expected_home}
+test "$(sha256sum {TERRA_DLL} | cut -d' ' -f1)" = {expected_terra}
 trap - EXIT
 printf 'HOME_THEME={theme}\\n'
 """
@@ -654,10 +832,21 @@ def rollback_home(transport: TlsRootTransport) -> None:
     state = inspect_home(transport)
     if state == "absent":
         return
-    expected = _sha(home_rollback_script().encode("utf-8"))
+    expected = (
+        LEGACY_ROLLBACK_SHA256
+        if state == "legacy"
+        else _sha(home_rollback_script().encode("utf-8"))
+    )
+    if state == "legacy":
+        encoded_rollback = base64.b64encode(
+            legacy_home_rollback_script().encode("utf-8")
+        ).decode("ascii")
+        rollback_action = f"printf '%s' {shlex.quote(encoded_rollback)} | base64 -d | /bin/sh"
+    else:
+        rollback_action = f"/bin/cat {PERSISTENT}/home-rollback.sh | /bin/sh"
     command = f"""set -eu
 test \"$(sha256sum {PERSISTENT}/home-rollback.sh | cut -d' ' -f1)\" = {expected}
-{PERSISTENT}/home-rollback.sh
+{rollback_action}
 test \"$(sha256sum {TERRA_NATIVE} | cut -d' ' -f1)\" = {STOCK_HASHES['CompTerra.ni.dll']}
 test \"$(sha256sum {HOME_DLL} | cut -d' ' -f1)\" = {STOCK_HASHES['CompHome.dll']}
 test \"$(sha256sum {TERRA_DLL} | cut -d' ' -f1)\" = {STOCK_HASHES['CompTerra.dll']}

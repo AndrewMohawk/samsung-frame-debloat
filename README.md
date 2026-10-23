@@ -28,7 +28,7 @@ The complete service and package change list is in [`frame_debloat/manifest.json
 - Reads the exact stock `CompHome.dll` and `CompTerra.dll` from the owner's TV, verifies their firmware hashes, and patches them locally. Samsung assemblies are never shipped in this repository.
 - Replaces the large Home advertising banner with the included landscape image.
 - Keeps the app launcher and Continue Playing row while hiding the verified TV Plus Recommendation and Top Picks rows.
-- Keeps apps visible on entry and includes switchable `gallery` and `cinema` icon treatments for the five tested streaming apps and Live TV.
+- Keeps apps visible on entry and generates distinct, switchable `gallery` and `cinema` native Home layouts with matching icon treatments.
 - Moves the exact verified `CompTerra.ni.dll` to a managed backup because that native image otherwise bypasses the patched row filter.
 - Saves the original app, blocker, and mask state for guarded rollback.
 
@@ -85,7 +85,7 @@ The client private key remains on the owner's computer. The server key is placed
 
 ## Home themes
 
-`gallery` is the default. It uses the landscape hero and a dark teal icon set. `cinema` keeps the same app-first layout with a quieter near-black icon set. Pressing Down still enters Samsung's native Continue Playing detail view, including progress and resume behavior.
+`gallery` is the default. It puts a large app launcher directly below the landscape hero, followed by Continue Playing. `cinema` puts Continue Playing first and keeps a compact app shelf visible along the bottom edge. Both retain Samsung's native app launching and resume behavior.
 
 Preview a change without contacting the TV:
 
@@ -100,7 +100,9 @@ Apply either theme through the pinned root transport:
 .venv/bin/frame-debloat theme --tv 192.168.1.50 --set gallery --apply
 ```
 
-Theme changes use read-only bind mounts over the verified local icon cache. They do not edit application packages, launcher identities, or launch actions. Each switch verifies the stock or selected icon hashes, records the selected theme, restarts only Home, and restores the previous theme if applying the new one fails.
+Theme changes use read-only bind mounts for a locally generated Home assembly pair and the verified local icon cache. Samsung assemblies are generated from the owner's exact stock files and are not included in the repository. The switch does not edit application packages, launcher identities, or launch actions. It verifies both DLLs and every selected icon, records the selected theme, restarts only Home, and restores the previous complete theme if applying the new one fails.
+
+An installation made with the earlier private single-layout build is recognized only for guarded rollback. Roll it back with that TV's pinned local state, then install this version before switching layouts.
 
 `gallery` uses distinct full-color service cards with a cool frame. `cinema` uses ivory marks on black cards with bronze frames. Both replace Samsung's small generic Live TV glyph with a larger screen-and-play mark and red live indicator.
 
