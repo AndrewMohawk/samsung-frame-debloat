@@ -7,22 +7,22 @@ The controller is dry-run-first. Run it from the repository root:
 ```sh
 python -m benchmarks.home_benchmark --tv 192.168.1.50 --cold-home --trials 4
 python -m benchmarks.home_benchmark --tv 192.168.1.50 --cold-home --trials 4 --execute
-python -m benchmarks.home_benchmark --tv 192.168.1.50 --protocol mirrored --execute
+python -m benchmarks.home_benchmark --tv 192.168.1.50 --cold-home --protocol mirrored --blocks 2 --trials 2
 ```
 
-`--cold-home` is the controlled real-TV renderer restart trial. It requires the `paired` protocol, exactly one block, and exactly one discarded warmup per condition. `--trials` is configurable from 1 through 20 in this mode. The resulting condition order is stock then managed, on one boot, and the finalizer restores managed Home.
+`--cold-home` is the controlled real-TV renderer restart trial. The default `paired` protocol remains fixed to one stock-then-managed block. The `mirrored` protocol accepts 1 through 10 alternating four-position blocks. Both cold protocols require exactly one discarded warmup per position and accept 1 through 20 measured trials per position. The finalizer restores managed Home.
 
 The normal mode requires the installer's `baseline.json` and `install-state.json`. One narrowly scoped migration mode supports the tested owner state that predates those journals:
 
 ```sh
 python -m benchmarks.home_benchmark \
-  --tv 10.87.0.125 \
+  --tv 192.168.1.50 \
   --state-root ~/.local/share/frame-owner \
   --existing-owner-state \
   --cold-home
 
 python -m benchmarks.home_benchmark \
-  --tv 10.87.0.125 \
+  --tv 192.168.1.50 \
   --state-root ~/.local/share/frame-owner \
   --existing-owner-state \
   --cold-home \
@@ -54,7 +54,7 @@ Both modes hold the installer's per-TV transaction lock for the complete execute
 
 ## Experimental schedule
 
-The controlled cold mode is fixed to one paired block:
+The default cold `paired` mode is fixed to one block:
 
 | Position | Condition | Samples |
 | --- | --- | --- |
@@ -62,6 +62,23 @@ The controlled cold mode is fixed to one paired block:
 | 1 | managed | 1 discarded cold warmup, then `--trials` measured cold starts |
 
 Setup establishes managed Home. The stock position begins only from managed Home and dispatches the retained rollback and postrollback scripts. The managed position begins only from that recoverable stock state and dispatches the retained apply script. This preserves one stock-to-managed transition and leaves the complete block in managed state before final restoration.
+
+For a two-block counterbalanced cold run against the existing owner state:
+
+```sh
+python -m benchmarks.home_benchmark \
+  --tv 192.168.1.50 \
+  --state-root ~/.local/share/frame-owner \
+  --existing-owner-state \
+  --cold-home \
+  --protocol mirrored \
+  --blocks 2 \
+  --warmups 1 \
+  --trials 2 \
+  --execute
+```
+
+Two mirrored blocks contain four positions per condition. With `--trials 2`, the run requests 8 measured samples per condition, plus 8 discarded warmups, for 24 cold renderer starts. With `--trials 3`, it requests 12 measured samples per condition, plus the same 8 warmups, for 32 cold renderer starts. An invalid sample fails the run rather than being automatically replaced.
 
 Each cold sample kills CSFS with `app_launcher -k com.samsung.tv.csfs -u 5001`, polls until the exact NUL-delimited command-line argument `/opt/usr/apps/com.samsung.tv.csfs/bin/csfs.dll` is absent, and starts CSFS with:
 
@@ -81,7 +98,7 @@ The default `paired` protocol has two positions per block:
 | `mirrored` | Even, beginning with block 0 | managed, stock, stock, managed |
 | `mirrored` | Odd | stock, managed, managed, stock |
 
-Setup establishes managed Home. In each paired block, the stock position requires that managed starting state, and the managed position requires the recoverable stock state left by the first position. Both measured states therefore follow one cross-state retained-script restart, and every complete paired block returns Home to managed. The checks use the transition's existing pre-dispatch inspection and do not add a restart. `mirrored` preserves the original four-position alternating schedule for advanced runs.
+Setup establishes managed Home. In each paired block, the stock position requires that managed starting state, and the managed position requires the recoverable stock state left by the first position. Both measured states therefore follow one cross-state retained-script restart, and every complete paired block returns Home to managed. The checks use the transition's existing pre-dispatch inspection and do not add a restart. `mirrored` uses the four-position alternating schedule in both cold and original full modes, carrying the required predecessor state through every position and block boundary.
 
 Every phase dispatches its retained script even when the preceding position has the same condition. Managed phases run the retained hash-checked `home-apply.sh`; stock phases run the retained hash-checked `home-rollback.sh` and `home-postrollback.sh`. Every actual dispatch is bracketed by lightweight process-identity probes. Each probe resolves exactly one CSFS and HomeMedia PID by matching a complete NUL-delimited command-line argument, double-reads each PID and `/proc/PID/stat` start time for stability, and records the boot ID. In cold mode, the transition is accepted only when the boot remains the established benchmark boot and each target's stable `(PID, start_ticks)` tuple changes after dispatch. Samsung process pooling can reassign an application to an older worker, so cold mode accepts greater, equal, or earlier start ticks when the changed PID makes the tuple distinct; an identical tuple is rejected. The raw `home_transition_restart_proof` event records this rule as `same_boot_and_each_stable_pid_start_ticks_tuple_changed` with both identities. The original full mode retains the stricter gate: each target's stable start ticks must strictly increase after dispatch, even when its PID changes, and the event records `same_boot_and_each_stable_start_ticks_strictly_increased`. These gates apply to same-state and cross-state transitions, including clean command returns. A transport ambiguity never causes mutation replay. Only the read-only post-dispatch identity probe may retry; the subsequent state inspection remains single-attempt, and the applicable restart proof is still required.
 
@@ -142,6 +159,6 @@ In that mode, the CPU and fault interval spans only the measured trial batch for
 
 ## Interpretation
 
-The summary provides descriptive medians, nearest-rank p95 values, ranges, and within-block stock-minus-managed median timing differences. It does not claim statistical significance. The comparison covers one television, one firmware, and one boot. Cache warmth, background jobs, content state, and thermal behavior can still differ across positions. The controlled cold trial's fixed stock-then-managed order preserves the requested transition but does not counter linear drift within the block. The advanced mirrored schedule belongs to the original full mode and cannot remove every confounder.
+The summary provides descriptive medians, nearest-rank p95 values, ranges, and within-block stock-minus-managed median timing differences. For cold mirrored runs, `adjacent_phase_pair_median_differences_ms` also reports positions 0-1 and 2-3 from each exact complete block. It reduces each phase to its measured-trial median for cold start-to-opaque and dispatch-to-return, records whether managed or stock came first, and subtracts the managed phase median from the stock phase median. Incomplete blocks contribute no pair effects. These pair effects are descriptive phase-median units, not independent trial samples or tests of statistical significance. Two mirrored blocks counterbalance which condition comes first, but cache warmth, background jobs, content state, thermal behavior, and other same-boot drift can still differ across positions.
 
 The stock condition restores Samsung's Home surface while the rest of the managed debloat state stays constant. It is not a fully stock television. Do not compare these measurements with snapshots from different boots, boot ages, devices, or workloads.

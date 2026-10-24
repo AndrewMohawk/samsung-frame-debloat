@@ -28,10 +28,12 @@ jobs:
       - name: Install package
         run: python -m pip install .
 
-      - name: Run offline suite
+      - name: Run offline suites
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python -m unittest discover -s tests -v
+        run: |
+          python -m unittest discover -s tests -v
+          python -m unittest discover -s benchmarks -v
 
       - name: Build wheel
         run: python -m pip wheel . --no-deps --wheel-dir dist
@@ -50,12 +52,24 @@ jobs:
               assert any(name.endswith("/share/doc/samsung-frame-debloat/NOTICE.md") for name in names)
               assert "frame_debloat/licenses/ArchiveRoot-UNLICENSE.txt" in names
               assert "frame_debloat/licenses/Mono.Cecil-LICENSE.txt" in names
-              surface_assets = {
+              package_assets = {
+                  "frame_debloat/home_themes.tar.gz",
+                  "frame_debloat/assets/ArchiveRoot.dll",
+                  "frame_debloat/assets/ArchiveRoot.runtimeconfig.json",
+                  "frame_debloat/home_patcher/Mono.Cecil.dll",
+                  "frame_debloat/home_patcher/Mono.Cecil.Mdb.dll",
+                  "frame_debloat/home_patcher/Mono.Cecil.Pdb.dll",
+                  "frame_debloat/home_patcher/Mono.Cecil.Rocks.dll",
+                  "frame_debloat/home_patcher/OwnerBanner.dll",
+                  "frame_debloat/home_patcher/Patcher.deps.json",
+                  "frame_debloat/home_patcher/Patcher.dll",
+                  "frame_debloat/home_patcher/Patcher.runtimeconfig.json",
+                  "frame_debloat/home_patcher/banner.png",
                   "frame_debloat/home_surface/ViewPluginPageFrameSurface.dll",
                   "frame_debloat/home_surface/gallery-artwork.jpg",
                   "frame_debloat/home_surface/live-tv.png",
               }
-              assert surface_assets.issubset(names), surface_assets.difference(names)
+              assert package_assets.issubset(names), package_assets.difference(names)
               assert not any(name.lower().endswith(".pdb") for name in names)
               assert not any(name.endswith((".key", ".crt")) for name in names)
               samsung_assemblies = {

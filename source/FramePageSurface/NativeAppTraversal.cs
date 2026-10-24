@@ -8,33 +8,36 @@ namespace Frame.PageSurface;
 
 internal static class NativeAppTraversal
 {
-    internal static IReadOnlyList<Tile> ExtractOrdered(MultiViewModel vm)
+    internal static NativeLauncherSnapshot ExtractLauncher(
+        MultiViewModel vm,
+        int maximumCount)
     {
         IReadOnlyList<TileViewModel> ordered = GetOrderedLauncherLeaves(vm);
-        if (ordered == null) return Array.Empty<Tile>();
-        var result = new List<Tile>(Math.Min(5, ordered.Count));
-        for (int i = 0; i < ordered.Count && result.Count < 5; i++)
-        {
-            Tile tile = ordered[i]?.Tile;
-            if (NativeActionBinding.IsValidApp(tile)) result.Add(tile);
-        }
-        return result;
-    }
+        if (ordered == null) return NativeLauncherSnapshot.Empty;
 
-    internal static Tile ExtractExactLiveTv(MultiViewModel vm)
-    {
-        IReadOnlyList<TileViewModel> ordered = GetOrderedLauncherLeaves(vm);
-        if (ordered == null) return null;
-
-        Tile match = null;
+        int capacity = Math.Max(0, maximumCount);
+        var apps = new List<Tile>(Math.Min(capacity, ordered.Count));
+        Tile liveTv = null;
+        bool duplicateLiveTv = false;
         for (int i = 0; i < ordered.Count; i++)
         {
-            Tile candidate = ordered[i]?.Tile;
-            if (!NativeActionBinding.IsValidLiveTv(candidate)) continue;
-            if (match != null) return null;
-            match = candidate;
+            Tile tile = ordered[i]?.Tile;
+            if (NativeActionBinding.IsValidLiveTv(tile))
+            {
+                if (liveTv != null || duplicateLiveTv)
+                {
+                    liveTv = null;
+                    duplicateLiveTv = true;
+                }
+                else
+                {
+                    liveTv = tile;
+                }
+            }
+            if (apps.Count < capacity && NativeActionBinding.IsValidApp(tile))
+                apps.Add(tile);
         }
-        return match;
+        return new NativeLauncherSnapshot(liveTv, apps);
     }
 
     internal static string ReadTitle(Tile candidate)
@@ -48,26 +51,8 @@ internal static class NativeAppTraversal
         Tile candidate,
         out NativeAppPresentation presentation)
     {
-        return TryReadPresentation(candidate, liveTv: false, out presentation);
-    }
-
-    internal static bool TryReadLiveTvPresentation(
-        Tile candidate,
-        out NativeAppPresentation presentation)
-    {
-        return TryReadPresentation(candidate, liveTv: true, out presentation);
-    }
-
-    private static bool TryReadPresentation(
-        Tile candidate,
-        bool liveTv,
-        out NativeAppPresentation presentation)
-    {
         presentation = null;
-        bool valid = liveTv
-            ? NativeActionBinding.IsValidLiveTv(candidate)
-            : NativeActionBinding.IsValidApp(candidate);
-        if (!valid) return false;
+        if (!NativeActionBinding.IsValidApp(candidate)) return false;
 
         try
         {
@@ -118,6 +103,32 @@ internal static class NativeAppTraversal
         }
     }
 
+    internal static bool TryReadLiveTvTitle(
+        Tile candidate,
+        out string title)
+    {
+        title = String.Empty;
+        if (!NativeActionBinding.IsValidLiveTv(candidate)) return false;
+
+        try
+        {
+            JsonObject root = JsonNode.Parse(
+                candidate.ViewPluginEntity.CurrentElement.UIJson) as JsonObject;
+            if (root == null) return false;
+
+            title = FirstText(root, "title");
+            if (String.IsNullOrWhiteSpace(title))
+                title = FirstText(root["content_detail"] as JsonObject,
+                    "content_title", "program_title");
+            return !String.IsNullOrWhiteSpace(title);
+        }
+        catch
+        {
+            title = String.Empty;
+            return false;
+        }
+    }
+
     private static string FirstText(JsonObject root, params string[] keys)
     {
         if (root == null) return String.Empty;
@@ -136,11 +147,22 @@ internal static class NativeAppTraversal
 
         IReadOnlyList<IReadOnlyList<TileViewModel>> top =
             ((ListViewModel)vm).GetDataList();
-        Tile launcher = UniqueExact(top, "d/launcher", "d/launcher");
-        if (launcher == null) return null;
+        if (!TryFindUniqueExact(top, "d/launcher", "d/launcher",
+            out TileViewModel launcherViewModel,
+            out int groupIndex,
+            out int itemIndex))
+        {
+            return null;
+        }
 
+        Tile launcher = launcherViewModel.Tile;
         MultiLayerViewModel launcherModel = vm.GetLayerViewModel(launcher);
-        if (launcherModel == null) return null;
+        if (launcherModel == null)
+        {
+            vm.SetParentTile(launcher, groupIndex, itemIndex);
+            launcherModel = vm.GetLayerViewModel(launcher);
+            if (launcherModel == null) return null;
+        }
 
         ListViewModel rowModel = (ListViewModel)launcherModel;
         IReadOnlyList<TileViewModel> groups = rowModel.GetGroupList();
@@ -159,32 +181,62 @@ internal static class NativeAppTraversal
         return layerIndex < 0 ? null : data[layerIndex];
     }
 
-    private static Tile UniqueExact(
+    private static bool TryFindUniqueExact(
         IReadOnlyList<IReadOnlyList<TileViewModel>> data,
         string classId,
-        string id)
+        string id,
+        out TileViewModel match,
+        out int groupIndex,
+        out int itemIndex)
     {
-        if (data == null) return null;
-        Tile match = null;
+        match = null;
+        groupIndex = -1;
+        itemIndex = -1;
+        if (data == null) return false;
+
         for (int i = 0; i < data.Count; i++)
         {
             IReadOnlyList<TileViewModel> row = data[i];
             if (row == null) continue;
             for (int j = 0; j < row.Count; j++)
             {
-                Tile tile = row[j]?.Tile;
+                TileViewModel candidate = row[j];
+                Tile tile = candidate?.Tile;
                 if (!Exact(tile, classId, id)) continue;
-                if (match != null) return null;
-                match = tile;
+                if (match != null)
+                {
+                    match = null;
+                    groupIndex = -1;
+                    itemIndex = -1;
+                    return false;
+                }
+                match = candidate;
+                groupIndex = i;
+                itemIndex = j;
             }
         }
-        return match;
+        return match != null;
     }
 
     private static bool Exact(Tile tile, string classId, string id) =>
         tile != null &&
         String.Equals(tile.ClassID, classId, StringComparison.Ordinal) &&
         String.Equals(tile.ID, id, StringComparison.Ordinal);
+}
+
+internal sealed class NativeLauncherSnapshot
+{
+    internal static readonly NativeLauncherSnapshot Empty =
+        new NativeLauncherSnapshot(null, Array.Empty<Tile>());
+
+    internal NativeLauncherSnapshot(Tile liveTv, IReadOnlyList<Tile> apps)
+    {
+        LiveTv = liveTv;
+        Apps = apps ?? Array.Empty<Tile>();
+    }
+
+    internal Tile LiveTv { get; }
+    internal IReadOnlyList<Tile> Apps { get; }
 }
 
 internal sealed class NativeAppPresentation

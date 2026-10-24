@@ -4,6 +4,8 @@ __pycache__/
 .venv/
 dist/
 build/
+bin/
+obj/
 *.egg-info/
 *.key
 *.crt

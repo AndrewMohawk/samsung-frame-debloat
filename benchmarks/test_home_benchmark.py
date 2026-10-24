@@ -565,7 +565,7 @@ class DesignTests(unittest.TestCase):
             ):
                 benchmark.require_power_on({"power_state": state})
 
-    def test_cold_mode_is_one_paired_block_with_one_warmup(self):
+    def test_cold_mode_preserves_one_paired_block_and_allows_mirrored_blocks(self):
         parser = benchmark.build_parser()
         args = parser.parse_args(["--tv", "10.0.0.2", "--cold-home", "--trials", "3"])
         options = benchmark.validate_args(args)
@@ -574,11 +574,48 @@ class DesignTests(unittest.TestCase):
         self.assertEqual(options.blocks, 1)
         self.assertEqual(options.warmups, 1)
         self.assertEqual(options.trials, 3)
-        for extra in (["--blocks", "2"], ["--protocol", "mirrored"], ["--warmups", "2"]):
+        for extra in (["--blocks", "2"], ["--warmups", "2"]):
             with self.subTest(extra=extra), self.assertRaises(benchmark.BenchmarkError):
                 benchmark.validate_args(
                     parser.parse_args(["--tv", "10.0.0.2", "--cold-home", *extra])
                 )
+
+        mirrored = benchmark.validate_args(
+            parser.parse_args(
+                [
+                    "--tv",
+                    "10.0.0.2",
+                    "--cold-home",
+                    "--protocol",
+                    "mirrored",
+                    "--blocks",
+                    "2",
+                    "--trials",
+                    "3",
+                ]
+            )
+        )
+        self.assertTrue(mirrored.cold_home)
+        self.assertEqual(mirrored.protocol, "mirrored")
+        self.assertEqual(mirrored.blocks, 2)
+        self.assertEqual(mirrored.warmups, 1)
+        self.assertEqual(mirrored.trials, 3)
+        with self.assertRaisesRegex(benchmark.BenchmarkError, "one discarded warmup"):
+            benchmark.validate_args(
+                parser.parse_args(
+                    [
+                        "--tv",
+                        "10.0.0.2",
+                        "--cold-home",
+                        "--protocol",
+                        "mirrored",
+                        "--blocks",
+                        "2",
+                        "--warmups",
+                        "2",
+                    ]
+                )
+            )
 
     def test_protocol_orders_default_to_paired_and_preserve_mirrored(self):
         self.assertEqual(
@@ -703,6 +740,7 @@ class DesignTests(unittest.TestCase):
         self.assertEqual(summary["design"]["phases_requested"], 2)
         self.assertEqual(summary["within_block_difference_complete_blocks"], [0])
         self.assertEqual(len(summary["within_block_median_differences_ms"]), 1)
+        self.assertEqual(summary["adjacent_phase_pair_median_differences_ms"], [])
         self.assertEqual(summary["design"]["minimum_tls_command_gap_s"], 0.75)
         self.assertEqual(managed["end_csfs_home_media_pss_kb"]["median"], 100)
         self.assertEqual(managed["end_system_swap_used_kb"]["median"], 50)
@@ -717,10 +755,10 @@ class DesignTests(unittest.TestCase):
         runner = object.__new__(benchmark.BenchmarkRun)
         runner.options = types.SimpleNamespace(
             cold_home=True,
-            protocol="paired",
-            blocks=1,
+            protocol="mirrored",
+            blocks=2,
             warmups=1,
-            trials=1,
+            trials=2,
             poll_ms=25,
             opaque_timeout_s=Decimal("6"),
             source_settle_s=Decimal("0.25"),
@@ -733,41 +771,188 @@ class DesignTests(unittest.TestCase):
         runner.target = {}
         runner.restoration = {}
         runner.errors = []
-        home_result = {
-            "cold_start_to_opaque_wall_ms": 500.0,
-            "cold_start_to_opaque_uptime_ms": 500.0,
-            "cold_start_dispatch_to_return_wall_ms": 300.0,
-            "cold_start_dispatch_to_return_uptime_ms": 300.0,
-            "csfs": {"pid": 12, "start_ticks": 300, "uids": [5001] * 4},
-            "home_media": {"pid": 11, "start_ticks": 200, "uids": [5001] * 4},
-            "endpoint_combined_process_memory_kb": {"Pss": 50, "Rss": 80, "Swap": 3},
-            "endpoint_system_memory_kb": {
-                "MemAvailable": 900,
-                "SwapUsed": 50,
-                "SwapTotal": 300,
-                "SwapFree": 250,
-            },
+        timings = {
+            0: (
+                ((90.0, 110.0), (50.0, 70.0)),
+                ((190.0, 210.0), (110.0, 130.0)),
+                ((280.0, 320.0), (170.0, 190.0)),
+                ((140.0, 160.0), (80.0, 100.0)),
+            ),
+            1: (
+                ((140.0, 160.0), (80.0, 100.0)),
+                ((70.0, 80.0), (40.0, 50.0)),
+                ((120.0, 130.0), (70.0, 80.0)),
+                ((220.0, 230.0), (130.0, 140.0)),
+            ),
         }
+
+        def home_result(block, position, trial):
+            opaque_values, return_values = timings[block][position]
+            opaque_ms = opaque_values[trial]
+            return_ms = return_values[trial]
+            return {
+                "cold_start_to_opaque_wall_ms": opaque_ms,
+                "cold_start_to_opaque_uptime_ms": opaque_ms,
+                "cold_start_dispatch_to_return_wall_ms": return_ms,
+                "cold_start_dispatch_to_return_uptime_ms": return_ms,
+                "csfs": {"pid": 12, "start_ticks": 300, "uids": [5001] * 4},
+                "home_media": {"pid": 11, "start_ticks": 200, "uids": [5001] * 4},
+                "endpoint_combined_process_memory_kb": {
+                    "Pss": 50,
+                    "Rss": 80,
+                    "Swap": 3,
+                },
+                "endpoint_system_memory_kb": {
+                    "MemAvailable": 900,
+                    "SwapUsed": 50,
+                    "SwapTotal": 300,
+                    "SwapFree": 250,
+                },
+            }
+
         runner.phases = [
             {
-                "block": 0,
+                "block": block,
                 "position": position,
                 "condition": condition,
-                "trials": [{"trial": 0, "home": home_result}],
+                "trials": [
+                    {"trial": trial, "home": home_result(block, position, trial)}
+                    for trial in range(runner.options.trials)
+                ],
                 "process_interval": None,
             }
-            for position, condition in enumerate(("stock", "managed"))
+            for block in range(runner.options.blocks)
+            for position, condition in enumerate(
+                benchmark.condition_order_for_block(block, runner.options.protocol)
+            )
         ]
         summary = runner.summary("complete")
         managed = summary["aggregate"]["managed"]
+        stock = summary["aggregate"]["stock"]
+        self.assertEqual(summary["design"]["protocol"], "mirrored")
+        self.assertEqual(
+            summary["design"]["order_by_block"],
+            [
+                ["managed", "stock", "stock", "managed"],
+                ["stock", "managed", "managed", "stock"],
+            ],
+        )
+        self.assertEqual(summary["design"]["phases_per_block"], 4)
+        self.assertEqual(summary["design"]["phases_requested"], 8)
+        self.assertEqual(summary["completed_phases"], 8)
         self.assertEqual(summary["design"]["primary_metric"], "cold_start_to_opaque_wall_ms")
         self.assertEqual(
             summary["design"]["secondary_metric"],
             "cold_start_dispatch_to_return_wall_ms",
         )
         self.assertNotIn("home_to_opaque_wall_ms", managed)
+        self.assertEqual(managed["cold_start_to_opaque_wall_ms"]["count"], 8)
+        self.assertEqual(stock["cold_start_to_opaque_wall_ms"]["count"], 8)
+        self.assertEqual(managed["cold_start_to_opaque_wall_ms"]["median"], 115.0)
+        self.assertEqual(stock["cold_start_to_opaque_wall_ms"]["median"], 215.0)
         self.assertEqual(managed["endpoint_csfs_home_media_pss_kb"]["median"], 50)
         self.assertEqual(managed["endpoint_system_swap_used_kb"]["median"], 50)
+        self.assertEqual(summary["within_block_difference_complete_blocks"], [0, 1])
+        self.assertEqual(
+            summary["within_block_median_differences_ms"],
+            [
+                {
+                    "block": 0,
+                    "cold_start_to_opaque_wall_ms_stock_minus_managed": 120.0,
+                    "cold_start_dispatch_to_return_wall_ms_stock_minus_managed": 75.0,
+                },
+                {
+                    "block": 1,
+                    "cold_start_to_opaque_wall_ms_stock_minus_managed": 90.0,
+                    "cold_start_dispatch_to_return_wall_ms_stock_minus_managed": 55.0,
+                },
+            ],
+        )
+        self.assertEqual(
+            summary["adjacent_phase_pair_median_differences_ms"],
+            [
+                {
+                    "block": 0,
+                    "positions": [0, 1],
+                    "order": "managed-first",
+                    "phase_medians_ms": {
+                        "managed": {
+                            "cold_start_to_opaque_wall_ms": 100.0,
+                            "cold_start_dispatch_to_return_wall_ms": 60.0,
+                        },
+                        "stock": {
+                            "cold_start_to_opaque_wall_ms": 200.0,
+                            "cold_start_dispatch_to_return_wall_ms": 120.0,
+                        },
+                    },
+                    "cold_start_to_opaque_wall_ms_stock_minus_managed": 100.0,
+                    "cold_start_dispatch_to_return_wall_ms_stock_minus_managed": 60.0,
+                },
+                {
+                    "block": 0,
+                    "positions": [2, 3],
+                    "order": "stock-first",
+                    "phase_medians_ms": {
+                        "stock": {
+                            "cold_start_to_opaque_wall_ms": 300.0,
+                            "cold_start_dispatch_to_return_wall_ms": 180.0,
+                        },
+                        "managed": {
+                            "cold_start_to_opaque_wall_ms": 150.0,
+                            "cold_start_dispatch_to_return_wall_ms": 90.0,
+                        },
+                    },
+                    "cold_start_to_opaque_wall_ms_stock_minus_managed": 150.0,
+                    "cold_start_dispatch_to_return_wall_ms_stock_minus_managed": 90.0,
+                },
+                {
+                    "block": 1,
+                    "positions": [0, 1],
+                    "order": "stock-first",
+                    "phase_medians_ms": {
+                        "stock": {
+                            "cold_start_to_opaque_wall_ms": 150.0,
+                            "cold_start_dispatch_to_return_wall_ms": 90.0,
+                        },
+                        "managed": {
+                            "cold_start_to_opaque_wall_ms": 75.0,
+                            "cold_start_dispatch_to_return_wall_ms": 45.0,
+                        },
+                    },
+                    "cold_start_to_opaque_wall_ms_stock_minus_managed": 75.0,
+                    "cold_start_dispatch_to_return_wall_ms_stock_minus_managed": 45.0,
+                },
+                {
+                    "block": 1,
+                    "positions": [2, 3],
+                    "order": "managed-first",
+                    "phase_medians_ms": {
+                        "managed": {
+                            "cold_start_to_opaque_wall_ms": 125.0,
+                            "cold_start_dispatch_to_return_wall_ms": 75.0,
+                        },
+                        "stock": {
+                            "cold_start_to_opaque_wall_ms": 225.0,
+                            "cold_start_dispatch_to_return_wall_ms": 135.0,
+                        },
+                    },
+                    "cold_start_to_opaque_wall_ms_stock_minus_managed": 100.0,
+                    "cold_start_dispatch_to_return_wall_ms_stock_minus_managed": 60.0,
+                },
+            ],
+        )
+        self.assertEqual(len(summary["phase_process_identity"]), 8)
+
+        runner.phases.pop()
+        partial = runner.summary("failed")
+        self.assertEqual(partial["within_block_difference_complete_blocks"], [0])
+        self.assertEqual(
+            [
+                item["block"]
+                for item in partial["adjacent_phase_pair_median_differences_ms"]
+            ],
+            [0, 0],
+        )
 
     def test_paired_run_schedule_guards_cross_state_entries_and_ends_managed(self):
         class Journal:
@@ -798,6 +983,131 @@ class DesignTests(unittest.TestCase):
         self.assertEqual(schedule[0]["protocol"], "paired")
         self.assertEqual(schedule[0]["phases_requested"], 4)
         self.assertEqual(schedule[0]["order_by_block"], [["stock", "managed"]] * 2)
+
+    def test_mirrored_cold_run_schedule_preserves_every_counterbalanced_position(self):
+        class Journal:
+            def __init__(self):
+                self.events = []
+
+            def append(self, kind, **payload):
+                self.events.append((kind, payload))
+
+        runner = object.__new__(benchmark.BenchmarkRun)
+        runner.options = types.SimpleNamespace(
+            cold_home=True,
+            protocol="mirrored",
+            blocks=2,
+            warmups=1,
+            trials=2,
+        )
+        runner.journal = Journal()
+        runner.setup = mock.Mock()
+        runner.run_phase = mock.Mock()
+        runner.run_all()
+        self.assertEqual(
+            runner.run_phase.call_args_list,
+            [
+                mock.call(0, 0, "managed", required_before_state="managed"),
+                mock.call(0, 1, "stock", required_before_state="managed"),
+                mock.call(0, 2, "stock", required_before_state="recoverable"),
+                mock.call(0, 3, "managed", required_before_state="recoverable"),
+                mock.call(1, 0, "stock", required_before_state="managed"),
+                mock.call(1, 1, "managed", required_before_state="recoverable"),
+                mock.call(1, 2, "managed", required_before_state="managed"),
+                mock.call(1, 3, "stock", required_before_state="managed"),
+            ],
+        )
+        schedule = [payload for kind, payload in runner.journal.events if kind == "schedule"]
+        self.assertEqual(schedule[0]["trial_mode"], "cold_renderer_restart")
+        self.assertEqual(schedule[0]["protocol"], "mirrored")
+        self.assertEqual(schedule[0]["phases_per_block"], 4)
+        self.assertEqual(schedule[0]["phases_requested"], 8)
+        self.assertEqual(schedule[0]["warmups_per_phase"], 1)
+        self.assertEqual(schedule[0]["trials_per_phase"], 2)
+        self.assertEqual(
+            schedule[0]["order_by_block"],
+            [
+                ["managed", "stock", "stock", "managed"],
+                ["stock", "managed", "managed", "stock"],
+            ],
+        )
+
+    def test_cold_restore_recovers_renderer_before_reconciling_terminal_home_state(self):
+        recovery_raw = (
+            f"RECOVERY_BOOT_ID_START={TEST_BOOT_ID}\n"
+            f"RECOVERY_BOOT_ID_END={TEST_BOOT_ID}\n"
+            "RECOVERY_STARTED_CSFS=0\n"
+            "RECOVERY_CSFS_PID=12\n"
+            "RECOVERY_CSFS_START_TICKS=300\n"
+            "RECOVERY_CSFS_UIDS=5001:5001:5001:5001\n"
+        )
+
+        for terminal_state, transition_expected in (
+            ("managed", False),
+            ("recoverable", True),
+        ):
+            with self.subTest(terminal_state=terminal_state):
+                events = []
+
+                class Transport:
+                    def run(self, command):
+                        if "RECOVERY_BOOT_ID_START" in command:
+                            events.append("cold-recovery")
+                            return recovery_raw
+                        events.append("managed-attestation")
+                        return "BENCHMARK_MANAGED_ATTESTED=1\n"
+
+                runner = object.__new__(benchmark.BenchmarkRun)
+                runner.options = types.SimpleNamespace(
+                    cold_home=True,
+                    poll_ms=25,
+                    opaque_timeout_s=Decimal("6"),
+                )
+                runner.transport = Transport()
+                runner.trace_original = None
+                runner.starting_theme = "cinema"
+                runner.profile = {}
+                runner.scripts = {}
+                runner.manifest = None
+                runner.directory = None
+                runner.local_evidence = {}
+                runner.local_absences = []
+                runner.local_directories = {}
+                runner.restoration = {"attempted": False, "verified": False}
+                runner.journal = types.SimpleNamespace(append=mock.Mock())
+                runner.require_boot = mock.Mock()
+                runner.read_only_transport = mock.Mock(return_value=runner.transport)
+                runner.boot_probe = mock.Mock()
+
+                def inspect(reason):
+                    events.append("inspect")
+                    return terminal_state
+
+                runner.inspect_with_reconciliation = mock.Mock(side_effect=inspect)
+
+                def transition(*args, **kwargs):
+                    events.append("transition")
+
+                runner.transition = mock.Mock(side_effect=transition)
+                with (
+                    mock.patch.object(home, "get_home_theme", return_value="cinema"),
+                    mock.patch.object(home, "inspect_home", return_value="managed"),
+                    mock.patch.object(
+                        benchmark,
+                        "managed_attestation_command",
+                        return_value="managed-attestation-command",
+                    ),
+                ):
+                    runner.restore()
+
+                self.assertEqual(events[:2], ["cold-recovery", "inspect"])
+                if transition_expected:
+                    runner.transition.assert_called_once_with(
+                        "managed", "final restoration", allow_read_retry=True
+                    )
+                    self.assertEqual(events[2], "transition")
+                else:
+                    runner.transition.assert_not_called()
 
     def test_run_phase_journals_warmups_but_stores_only_measured_trials(self):
         class Journal:

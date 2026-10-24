@@ -240,6 +240,10 @@ class BootstrapTests(unittest.TestCase):
         self.assertIn("-Verify 0", script)
         self.assertIn("-naccept 1", script)
 
+    def test_root_service_template_disables_restart_rate_limit(self):
+        unit = bootstrap._root_unit("192.168.1.50").decode("ascii")
+        self.assertIn("\nStartLimitIntervalSec=0\n\n[Service]\n", unit)
+
     def test_injection_stays_below_proven_filename_bound(self):
         # The helper raises before the network call if the bound is exceeded.
         import unittest.mock as mock

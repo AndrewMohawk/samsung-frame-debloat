@@ -84,7 +84,7 @@ The client private key remains on the owner's computer. The server key is placed
 
 ## Source-owned Home page
 
-The page is a native NUI plugin with internal assembly name `Frame.PageSurface`. Samsung loads it from `ViewPluginPageFrameSurface.dll` in the existing page plugin directory. Its `Tizen.TV.Service.ViewPlugin.Page.Factory` implementation registers `TabMediaLayer` version 22 over the stock version 21, while keeping Samsung's `NewPageModel`, `MultiViewModel` and `TabMediaView` data path. The visible Gallery and Cinema page trees, cards and remote focus behavior are maintained in this repository's source.
+The page is a native NUI plugin with internal assembly name `Frame.PageSurface`. Samsung loads it from `ViewPluginPageFrameSurface.dll` in the existing page plugin directory. Its `Tizen.TV.Service.ViewPlugin.Page.Factory` implementation registers `TabMediaLayer` version 22 over the stock version 21. The normal path hosts the repository-owned surface directly from `PageViewBase`, while retaining Samsung's `NewPageModel` and nested `MultiViewModel` data. `TabMediaView` is constructed only as a lazy failure fallback. The visible Gallery and Cinema page trees, cards and remote focus behavior are maintained in this repository's source.
 
 `gallery` gives the landscape artwork most of the screen, with apps and Continue Watching side by side along the bottom. `cinema` uses the selected programme's artwork, title and saved progress above a Continue Watching row, with an app shelf along the bottom. Apps are visible on entry in both layouts. The on-page remote control switches themes; a real Gallery-to-Cinema switch was verified on the reference TV.
 
@@ -92,19 +92,24 @@ The page is a native NUI plugin with internal assembly name `Frame.PageSurface`.
 
 The wheel contains the owner-built plugin DLL, Gallery artwork and Live TV icon. Samsung reference assemblies and debug symbols are excluded. The earlier private DLL-pair and icon-overlay themes are legacy states for guarded recovery; they are not the architecture of this page.
 
+Version 0.5.1 includes a guarded in-place migration for the exact source-owned Home bundle shipped by 0.5.0. The migration verifies that predecessor's manifest, assets, retained scripts, original-file backups, metadata, live files and mount before replacing it. Any other old or modified bundle is rejected, and a failed migration restores and reapplies the verified predecessor.
+
 ### Controlled renderer-restart profile
 
-A completed same-boot profile compared Samsung's stock Home surface with the managed surface on the reference TV. The stock condition restored only Samsung's Home surface; every other debloat control stayed active. The fixed schedule ran stock then managed, with one discarded warmup and ten measured cold CSFS restarts per condition.
+The final profile measured the packaged plugin with SHA-256 `644231addf148e6a7bf503dcfbe59695dcaa598aedb1c89a21c09b2c046be6fe`. It compared Samsung's stock Home surface with the managed surface on one reference TV and one boot. The stock condition restored only Samsung's Home surface; every other debloat control stayed active.
+
+Two mirrored blocks ran managed–stock–stock–managed and then stock–managed–managed–stock. Each of the eight phases discarded one warmup and kept four measured cold CSFS restarts, producing sixteen measured samples per condition.
 
 | Endpoint | Stock median (Tukey IQR; range) | Managed median (Tukey IQR; range) | Stock − managed |
 | --- | ---: | ---: | ---: |
-| Start dispatch → `app_launcher` return | 581 ms (535–599; 393–658) | 599 ms (546–685; 502–800) | −17 ms |
-| Start dispatch → first sole-opaque CSFS observation | 2,857 ms (2,344–2,992; 2,107–3,181) | 3,224 ms (3,156–3,281; 3,098–3,379) | −368 ms |
-| Endpoint CSFS + HomeMedia PSS | 114,028 kB (108,969–115,920; 98,624–120,413) | 114,638 kB (113,738–116,895; 112,092–117,814) | −610 kB |
+| Start dispatch → `app_launcher` return | 592 ms (531–704; 345–1,391) | 582 ms (545–684; 417–770) | +10 ms |
+| Return → first sole-opaque CSFS observation | 2,268 ms (1,939–2,337; 1,361–2,680) | 1,829 ms (1,641–1,931; 1,331–2,060) | +439 ms |
+| Start dispatch → first sole-opaque CSFS observation | 2,838 ms (2,763–2,926; 2,283–3,076) | 2,372 ms (2,302–2,498; 2,029–2,791) | **+466 ms** |
+| Endpoint CSFS + HomeMedia PSS | 115,559 kB (114,111–128,544; 111,518–137,622) | 110,895 kB (108,993–129,261; 104,576–155,721) | +4,664 kB |
 
-The managed surface had the higher median for the sole-opaque observation in this block. The launcher-return and PSS distributions overlapped substantially; the sole-opaque IQRs did not, while their full ranges overlapped. This endpoint records the first compositor query which saw freshly launched CSFS as the only opaque top-level window. It does not measure final pixels, complete network content or input readiness.
+The revised managed surface reached the first sole-opaque observation 466 ms earlier at the aggregate median, a 16.4% reduction relative to stock. Both complete-block differences and all four adjacent mirrored pairs favoured managed at that endpoint. Launcher-return medians differed by 10 ms; most of the timing difference appeared after return in the renderer path. The overlapping PSS ranges and four HomeMedia process episodes per condition do not support a strong general memory claim.
 
-These descriptive results cover one television, one firmware, one boot and one fixed stock-to-managed order. Condition remains confounded with time, cache state, background work and thermal state. See [the benchmark protocol and interpretation limits](benchmarks/README.md) for the exact reset, identity, restoration and metric definitions. Private raw evidence stays outside Git.
+These are descriptive results from one television, firmware and boot. The endpoint is the first compositor query which observed freshly launched CSFS as the only opaque top-level window; it is an observation upper bound rather than final pixels or input readiness. See [the benchmark protocol and interpretation limits](benchmarks/README.md) for the exact reset, identity, restoration and metric definitions. Private raw evidence stays outside Git.
 
 ## Status and rollback
 
@@ -154,8 +159,9 @@ All automated tests are offline:
 
 ```sh
 PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m unittest discover -s tests -v
+PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -m unittest discover -s benchmarks -v
 ```
 
-The suite covers the capability manifest, dynamic public/SDB identity binding, dry-run behavior, private-address gate, packaged asset hashes, certificate permissions and pinning, filename bound, the generated TLS shell and client end to end on localhost, Home preparation before cleanup mutation, shell syntax, postconditions, two-pass baseline rollback, delayed uninstall generation, receipt validation, and resumable uninstall journaling.
+The two suites cover the renderer benchmark scheduler and summaries as well as the capability manifest, dynamic public/SDB identity binding, dry-run behavior, private-address gate, packaged asset hashes, certificate permissions and pinning, filename bound, the generated TLS shell and client end to end on localhost, Home preparation before cleanup mutation, shell syntax, postconditions, two-pass baseline rollback, delayed uninstall generation, receipt validation, and resumable uninstall journaling.
 
 See [`docs/ROOT.md`](docs/ROOT.md) for the root chain and [`docs/SAFETY.md`](docs/SAFETY.md) for the failure and recovery boundaries.

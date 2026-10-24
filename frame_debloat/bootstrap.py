@@ -221,6 +221,7 @@ def _root_unit(tv_address: str) -> bytes:
 Description=Samsung Frame owner mTLS root service
 After=network.target
 ConditionPathExists={ROOT_DIR}/enabled
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple

@@ -13,7 +13,7 @@ Both themes preserve Samsung's 112 px stock navigation rail and provide a focusa
 - Primary labels and cards begin at x=168, leaving 56 px inside the rail boundary.
 - The theme control occupies x=1608 to 1856 and y=58 to 110. It switches themes and persists the selection.
 - Focus chrome is drawn in independent overlays and never reflows neighboring content.
-- Directional navigation uses an explicit focus graph. Moving left beyond the owned surface or pressing Back returns control to stock navigation.
+- Directional navigation uses an explicit focus graph. Back always returns control to stock navigation. In Gallery, Left at the start of an owned row also returns to stock navigation; in Cinema, that Left exit is available from Live TV while the theme control and Continue Watching row retain focus at their left edges.
 
 ## Gallery
 
@@ -31,7 +31,7 @@ Both themes preserve Samsung's 112 px stock navigation rail and provide a focusa
 - Static left and bottom scrims protect the hero text and filmstrip.
 - The hero derives its eyebrow, title, subtitle, progress, and remaining time from the selected native presentation.
 - Five 304×171 Continue Watching cards begin at y=590. Each available card shows artwork, title, provider, and progress.
-- The fixed app shelf occupies y=842 to 1080 and contains six 96×96 app cards: Live TV plus five native app presentations.
+- The fixed app shelf occupies y=842 to 1080 and contains ten 96×96 app cards: Live TV plus nine native app presentations.
 - Palette: canvas `#080B0D`, shelf `#10171A`, text `#F6EADB`, secondary `#D8CFC3`, progress and selection `#C78B56`.
 - Initial focus is the first available Continue Watching item. If none is available, focus falls back to Live TV.
 - The hero updates when a Continue Watching card gains focus. It never rotates, advertises, or autoplays.
@@ -53,8 +53,10 @@ Both themes preserve Samsung's 112 px stock navigation rail and provide a focusa
 
 ## Implementation Boundaries
 
-Tizen NUI owns every visible card, label, scrim, border, focus overlay, and hero element. Fades use deterministic alpha plates rather than shaders. Native model traversal supplies presentation data, and renderer-free action bindings retain the stock app-launch and resume behavior.
+`OwnedTabMediaView` derives directly from `PageViewBase`, attaches the source-owned `FrameRendererSurface` to the page layout, and drives the stock `MultiViewModel` lifecycle. If the owned surface cannot be created or shown, lifecycle and focus handling pass to a stock `TabMediaView` fallback.
 
-The implemented bridge supports six apps in each theme, three Gallery Continue Watching cards, and five Cinema Continue Watching cards. A missing native presentation hides its card. The selected Cinema presentation drives the hero without a separate promotional asset or renderer.
+Tizen NUI owns every visible card, label, scrim, border, focus overlay, and hero element. Fades use deterministic alpha plates rather than shaders. Native model traversal supplies presentation data, and renderer-free action bindings retain the stock app-launch and resume behavior. The direct surface makes bounded focus-acquisition attempts; failure returns focus to the stock sidebar.
 
-Live proof is limited to the owned reference TV on its recorded firmware. The repository installer migrated that TV from the legacy Home overlay to this source-owned plugin, verified the resulting managed state, and completed a real Gallery-to-Cinema switch. Those checks occurred in one boot session; the final plugin has no reboot or physical power-cycle proof, clean second-device proof, or proof on another firmware.
+The implemented bridge supports six Gallery app cards and ten Cinema app cards, including Live TV in each total, plus three Gallery Continue Watching cards and five Cinema Continue Watching cards. A missing native presentation hides its card. The selected Cinema presentation drives the hero without a separate promotional asset or renderer.
+
+Live proof is limited to the owned reference TV on its recorded firmware. The repository installer migrated that TV from the legacy Home overlay to the packaged plugin with SHA-256 `644231addf148e6a7bf503dcfbe59695dcaa598aedb1c89a21c09b2c046be6fe`, verified the resulting managed state, and completed a real Gallery-to-Cinema switch. Those checks occurred in one boot session; this exact plugin has no reboot or physical power-cycle proof, clean second-device proof, or proof on another firmware.

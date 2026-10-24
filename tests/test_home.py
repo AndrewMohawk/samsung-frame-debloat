@@ -26,6 +26,12 @@ def sample_profile():
     return home._profile(dict.fromkeys(home.SURFACE_FILES), parent)
 
 
+def previous_profile():
+    profile = sample_profile()
+    profile["bundle"] = dict(home.PREVIOUS_SURFACE_HASHES)
+    return home._validate_profile(profile, home.PREVIOUS_SURFACE_HASHES)
+
+
 class SurfaceTransport:
     def __init__(self, profile=None, state="managed"):
         self.profile = profile or sample_profile()
@@ -132,7 +138,7 @@ mounts.write_text("".join(f'{v["source"]} {k} none {v["flags"]} 0 0\n' for k,v i
 
 
 class ShellSandbox:
-    def __init__(self, root, originals=None):
+    def __init__(self, root, originals=None, bundle=None):
         self.root = root
         self.managed, self.data, self.plugin = root / "managed", root / "data", root / "plugin.dll"
         self.managed.mkdir(); self.data.mkdir(); (self.managed / "originals").mkdir()
@@ -156,10 +162,22 @@ class ShellSandbox:
             backup = self.managed / "originals" / name; backup.write_bytes(content); backup.chmod(0o640)
             self.set_metadata(backup, original)
         self.profile = home._profile(self.originals, self.parent)
+        if bundle is not None:
+            self.profile["bundle"] = dict(bundle)
+            home._validate_profile(self.profile, bundle)
+        self.bundle_hashes = {}
+        if self.profile["bundle"] == home.PREVIOUS_SURFACE_HASHES:
+            self.bundle_hashes = {
+                digest: home.SURFACE_HASHES[name]
+                for name, digest in home.PREVIOUS_SURFACE_HASHES.items()
+            }
         for name, data in home.surface_assets().items():
             path = self.managed / name; path.write_bytes(data)
             self.set_metadata(path, {"uid": 0, "gid": 0, "mode": "644", "label": "User::Home"})
         (self.managed / "theme").write_bytes(b"gallery\n")
+        manifest = self.managed / "manifest.json"; manifest.write_bytes(home._manifest_bytes(self.profile))
+        manifest.chmod(0o600)
+        self.set_metadata(manifest, {"uid": 0, "gid": 0, "mode": "600", "label": "_"})
         self.state_path.write_text(json.dumps(self.state))
         for name in ("stat", "ls", "chown", "chmod", "chsmack", "mv", "mount", "umount"):
             executable = self.shims / name
@@ -182,7 +200,7 @@ class ShellSandbox:
 
     def rewrite(self, script):
         script = script.replace(home._legacy_clean_guards(), ":\n")
-        script = script.replace(home._runtime_functions(), '''stop_started=0
+        runtime = '''stop_started=0
 quiesce() {
   stop_started=1
   printf stopped > "$HOME_TEST_APPS"
@@ -197,10 +215,14 @@ restart() {
   printf running > "$HOME_TEST_APPS"
   stop_started=0
 }
-''')
+'''
+        script = script.replace(home._runtime_functions(), runtime)
+        script = script.replace(home._previous_runtime_functions(), runtime)
         script = script.replace(home.PERSISTENT, str(self.managed)).replace(home.SURFACE_DLL, str(self.plugin)).replace(home.CSFS_DATA, str(self.data))
         script = script.replace(home.MUTATION_LOCK, str(self.root / "mutation.lock"))
         script = script.replace("/proc/mounts", str(self.mounts))
+        for original, rewritten in self.bundle_hashes.items():
+            script = script.replace(original, rewritten)
         for original, rewritten in getattr(self, "hashes", {}).items():
             script = script.replace(original, rewritten)
         return script
@@ -233,10 +255,38 @@ restart() {
         return transport, transport.calls[-1]
 
 
+def prepare_upgrade_stage(box, root, name="upgrade-stage"):
+    profile = home._current_profile(box.profile)
+    payloads = {
+        **home.surface_assets(),
+        "manifest.json": home._manifest_bytes(profile),
+        "theme": b"gallery\n",
+        **home._script_payloads(profile),
+    }
+    box.state = json.loads(box.state_path.read_text())
+    stage = root / name
+    stage.mkdir()
+    box.set_metadata(stage, {"uid": 0, "gid": 0, "mode": "700", "label": "_"})
+    (stage / ".mutation-running").write_text("pending\n")
+    for filename, data in payloads.items():
+        path = stage / filename
+        if filename.endswith(".sh"):
+            rewritten = box.rewrite(data.decode()).encode()
+            box.hashes[home._sha(data)] = home._sha(rewritten)
+            data = rewritten
+        path.write_bytes(data)
+        path.chmod(0o700 if filename.endswith(".sh") else 0o600)
+        box.set_metadata(path, {"uid": 0, "gid": 0,
+                                "mode": "700" if filename.endswith(".sh") else "600",
+                                "label": "_"})
+    box.save_metadata()
+    return profile, payloads, stage
+
+
 class HomeSurfaceTests(unittest.TestCase):
     def test_bundle_release_hash_and_no_dotnet(self):
         self.assertEqual(set(home.surface_assets()), set(home.SURFACE_HASHES))
-        self.assertEqual(home.SURFACE_HASHES["ViewPluginPageFrameSurface.dll"], "81bf5f7af93f9082c89c41b8a1422a52e3bb94cdd1dc2219965bf6441633b120")
+        self.assertEqual(home.SURFACE_HASHES["ViewPluginPageFrameSurface.dll"], "644231addf148e6a7bf503dcfbe59695dcaa598aedb1c89a21c09b2c046be6fe")
         with mock.patch("subprocess.run", side_effect=AssertionError("no host runtime needed")):
             self.assertEqual(home.preflight_host("/missing/dotnet"), "")
 
@@ -246,9 +296,76 @@ class HomeSurfaceTests(unittest.TestCase):
         with mock.patch.object(home.resources, "files", return_value=resource), self.assertRaisesRegex(home.HomeError, "hash check"):
             home.surface_assets()
 
+    def test_only_exact_predecessor_bundle_and_scripts_are_allowlisted(self):
+        profile = previous_profile()
+        scripts = home._script_payloads(profile)
+        self.assertEqual(home._sha(scripts["home-apply.sh"]),
+                         "ec3851e4a6ecda2257515a1660088c4a33b7bbea88de83c540db70a78703c8fd")
+        self.assertEqual(home._sha(scripts["home-rollback.sh"]),
+                         "e10104e29d3ebf5859ebe48310b58ac9ee6d5d17d57d9e51f052ca78c7dbf3bb")
+        self.assertEqual(home._sha(scripts["home-postrollback.sh"]),
+                         "def0959ab5860b7977a510148bf33e0c7314fca3b1ee82dfaf958e1bf4801b18")
+        drifted = json.loads(json.dumps(profile))
+        drifted["bundle"]["live-tv.png"] = "0" * 64
+        with self.assertRaisesRegex(home.HomeError, "does not match this release"):
+            home._parse_manifest(json.dumps(drifted).encode())
+
+    def test_predecessor_inspect_theme_and_rollback_pin_its_retained_scripts(self):
+        profile = previous_profile()
+        scripts = home._script_payloads(profile)
+        transport = SurfaceTransport(profile)
+        self.assertEqual(home.inspect_home(transport), "managed")
+        inspection = transport.calls[-1]
+        self.assertIn(home.PREVIOUS_SURFACE_HASHES["ViewPluginPageFrameSurface.dll"], inspection)
+        for data in scripts.values():
+            self.assertIn(home._sha(data), inspection)
+
+        with mock.patch.object(home, "write_remote_file"):
+            home.set_home_theme(transport, "cinema")
+        theme_action = transport.calls[-1]
+        self.assertIn(f'run_checked "$p/home-apply.sh" {home._sha(scripts["home-apply.sh"])}', theme_action)
+        self.assertIn(home.PREVIOUS_SURFACE_HASHES["live-tv.png"], theme_action)
+
+        home.rollback_home(transport)
+        rollback = transport.calls[-1]
+        self.assertIn(f'run_checked "$p/home-rollback.sh" {home._sha(scripts["home-rollback.sh"])}', rollback)
+        self.assertIn(f'run_checked "$p/home-postrollback.sh" {home._sha(scripts["home-postrollback.sh"])}', rollback)
+
+    def test_predecessor_preparation_builds_guarded_current_upgrade(self):
+        predecessor = previous_profile()
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            manifest = home._prepared_surface_manifest(directory)
+            manifest.parent.mkdir()
+            manifest.write_bytes(home._manifest_bytes(predecessor))
+            transport = SurfaceTransport(predecessor)
+            with mock.patch.object(home, "write_remote_file") as upload:
+                home.install_prepared_home(transport, directory)
+
+            setup = next(call for call in transport.calls if ".mutation-running" in call and "mkdir -m 700" in call)
+            self.assertIn("test -d " + home.PERSISTENT, setup)
+            action = next(call for call in transport.calls if "old_moved=0" in call)
+            self.assertIn(home._sha(home._manifest_bytes(predecessor)), action)
+            self.assertIn(home.PREVIOUS_SURFACE_HASHES["ViewPluginPageFrameSurface.dll"], action)
+            self.assertIn(home.SURFACE_HASHES["ViewPluginPageFrameSurface.dll"], action)
+            self.assertIn("upgrade_committed=1", action)
+            self.assertIn("mv -T \"$p\"", action)
+            self.assertIn("run_checked \"$p/home-apply.sh\"", action)
+            self.assertEqual(subprocess.run(["/bin/sh", "-n"], input=action, text=True,
+                                            capture_output=True).returncode, 0)
+
+            uploaded_manifest = next(
+                call.args[2] for call in upload.call_args_list if call.args[1].endswith("/manifest.json")
+            )
+            self.assertEqual(home._parse_manifest(uploaded_manifest)["bundle"], home.SURFACE_HASHES)
+            self.assertTrue(json.loads((directory / "home-stage.json").read_text())["committed"])
+
     def test_current_and_legacy_scripts_parse(self):
         profile = sample_profile()
+        predecessor = previous_profile()
         for script in (home.home_apply_script(profile), home.home_rollback_script(profile),
+                       home._previous_home_apply_script(predecessor),
+                       home._previous_home_rollback_script(predecessor),
                        home._rollback_postconditions(profile), home._surface_preflight(),
                        home.legacy_home_rollback_script(), home.legacy_themed_home_rollback_script()):
             result = subprocess.run(["/bin/sh", "-n"], input=script, text=True, capture_output=True)
@@ -363,6 +480,71 @@ class HomeSurfaceTests(unittest.TestCase):
                 metadata = box.live_metadata(box.data / name)
                 self.assertEqual({key: metadata[key] for key in ("uid", "gid", "mode", "label")},
                                  {"uid": 5001, "gid": 1051, "mode": "660", "label": home.CSFS_LABEL})
+
+    def test_real_shell_predecessor_upgrade_preserves_originals_and_can_rollback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            box = ShellSandbox(root, {"frame-home-theme": b"owner theme\n"},
+                               bundle=home.PREVIOUS_SURFACE_HASHES)
+            applied = box.run(home._previous_home_apply_script(box.profile))
+            self.assertEqual(applied.returncode, 0, applied.stderr)
+
+            profile, payloads, stage = prepare_upgrade_stage(box, root)
+
+            token = "0123456789abcdef0123456789abcdef"
+            acquired = box.run(home._surface_header() + f"mutation_acquire {token}\n")
+            self.assertEqual(acquired.returncode, 0, acquired.stderr)
+            action = home._upgrade_install_action(box.profile, profile, payloads, token, str(stage))
+            upgraded = box.run(action)
+            self.assertEqual(upgraded.returncode, 0, upgraded.stderr)
+            self.assertFalse(Path(str(stage) + ".previous").exists())
+            self.assertEqual(home._parse_manifest((box.managed / "manifest.json").read_bytes())["bundle"],
+                             home.SURFACE_HASHES)
+            self.assertEqual((box.managed / "originals" / "frame-home-theme").read_bytes(),
+                             b"owner theme\n")
+            self.assertEqual(box.plugin.stat().st_ino,
+                             (box.managed / "ViewPluginPageFrameSurface.dll").stat().st_ino)
+
+            transport = SurfaceTransport(profile)
+            home.rollback_home(transport)
+            box.acquire_from(transport)
+            rolled_back = box.run(transport.calls[-1])
+            self.assertEqual(rolled_back.returncode, 0, rolled_back.stderr)
+            self.assertFalse(box.managed.exists())
+            self.assertFalse(box.plugin.exists())
+            self.assertEqual((box.data / "frame-home-theme").read_bytes(), b"owner theme\n")
+
+    def test_real_shell_failed_upgrade_restores_exact_predecessor(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            box = ShellSandbox(root, {"frame-home-theme": b"owner theme\n"},
+                               bundle=home.PREVIOUS_SURFACE_HASHES)
+            applied = box.run(home._previous_home_apply_script(box.profile))
+            self.assertEqual(applied.returncode, 0, applied.stderr)
+            profile, payloads, stage = prepare_upgrade_stage(box, root)
+            token = "fedcba9876543210fedcba9876543210"
+            acquired = box.run(home._surface_header() + f"mutation_acquire {token}\n")
+            self.assertEqual(acquired.returncode, 0, acquired.stderr)
+
+            action = home._upgrade_install_action(box.profile, profile, payloads, token, str(stage))
+            apply_hash = home._sha(payloads["home-apply.sh"])
+            needle = f'run_checked "$p/home-apply.sh" {apply_hash} "$mutation_token"\n'
+            self.assertEqual(action.count(needle), 1)
+            action = action.replace(needle, needle + "false\n", 1)
+            failed = box.run(action)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertFalse((root / "mutation.lock").exists())
+            self.assertFalse(Path(str(stage) + ".previous").exists())
+            self.assertFalse(stage.exists())
+            restored = home._parse_manifest((box.managed / "manifest.json").read_bytes())
+            self.assertEqual(restored["bundle"], home.PREVIOUS_SURFACE_HASHES)
+            self.assertEqual((box.managed / "originals" / "frame-home-theme").read_bytes(),
+                             b"owner theme\n")
+            self.assertEqual(box.plugin.stat().st_ino,
+                             (box.managed / "ViewPluginPageFrameSurface.dll").stat().st_ino)
+            checked = box.run(home._surface_header() + home._parent_guard(box.profile)
+                              + home._active_checks(home.PREVIOUS_SURFACE_HASHES))
+            self.assertEqual(checked.returncode, 0, checked.stderr)
 
     def test_real_shell_rollback_restores_exact_metadata_and_checks_independently(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -503,6 +685,93 @@ class HomeSurfaceTests(unittest.TestCase):
             box.mounts.write_text(f"x {box.plugin} none ro,nosuid,nodev 0 0\nx {box.plugin} none ro,nosuid,nodev 0 0\n")
             stacked = box.run(home._surface_header() + 'readonly_mount "$plugin"\n')
             self.assertNotEqual(stacked.returncode, 0)
+
+    def test_runtime_exact_proc_matcher_retries_transient_errors(self):
+        runtime = home._runtime_functions()
+        self.assertIn('grep -lFzx "$app_target" /proc/[0-9]*/cmdline', runtime)
+        with tempfile.TemporaryDirectory() as temporary:
+            counter = Path(temporary) / "grep-count"; counter.write_text("0")
+            script = runtime + r'''
+sleep() { :; }
+grep() {
+  count=$(cat "$RUNTIME_COUNTER"); count=$((count + 1))
+  printf '%s' "$count" > "$RUNTIME_COUNTER"
+  test "$1" = -lFzx
+  test "$2" = "$csfs_app"
+  if test "$count" = 1; then return 2; fi
+  printf '/proc/431/cmdline\n'
+}
+test "$(app_pids "$csfs_app")" = 431
+test "$(cat "$RUNTIME_COUNTER")" = 2
+'''
+            result = subprocess.run(["/bin/sh"], input=script, text=True, capture_output=True,
+                                    env={**os.environ, "RUNTIME_COUNTER": str(counter)})
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_runtime_quiesce_refuses_multiple_exact_matches(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            kills = Path(temporary) / "kills"; kills.write_text("")
+            script = home._runtime_functions() + r'''
+grep() {
+  if test "$2" = "$csfs_app"; then
+    printf '/proc/431/cmdline\n/proc/432/cmdline\n'
+    return 0
+  fi
+  return 1
+}
+app_launcher() { :; }
+sleep() { :; }
+kill() { printf '%s\n' "$*" >> "$RUNTIME_KILLS"; }
+if quiesce; then exit 79; fi
+test ! -s "$RUNTIME_KILLS"
+'''
+            result = subprocess.run(["/bin/sh"], input=script, text=True, capture_output=True,
+                                    env={**os.environ, "RUNTIME_KILLS": str(kills)})
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_runtime_quiesce_escalates_and_restart_recovery_is_bounded(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary) / "process-state"; state.write_text("running")
+            signals = Path(temporary) / "signals"; signals.write_text("")
+            quiesce = home._runtime_functions() + r'''
+grep() {
+  if test "$2" = "$csfs_app" && test "$(cat "$RUNTIME_STATE")" = running; then
+    printf '/proc/431/cmdline\n'
+    return 0
+  fi
+  return 1
+}
+app_launcher() { :; }
+sleep() { :; }
+kill() {
+  printf '%s\n' "$*" >> "$RUNTIME_SIGNALS"
+  if test "$1" = -KILL; then printf stopped > "$RUNTIME_STATE"; fi
+}
+quiesce
+'''
+            environment = {**os.environ, "RUNTIME_STATE": str(state),
+                           "RUNTIME_SIGNALS": str(signals)}
+            result = subprocess.run(["/bin/sh"], input=quiesce, text=True, capture_output=True,
+                                    env=environment)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            signal_lines = signals.read_text().splitlines()
+            self.assertIn("-TERM 431", signal_lines)
+            self.assertIn("-KILL 431", signal_lines)
+
+            restart = home._runtime_functions() + r'''
+grep() {
+  if test "$2" = "$csfs_app"; then printf '/proc/431/cmdline\n'
+  elif test "$2" = "$home_app"; then printf '/proc/532/cmdline\n'
+  else return 1
+  fi
+}
+app_launcher() { exit 81; }
+sleep() { :; }
+if restart normal; then exit 80; fi
+restart recovery
+'''
+            result = subprocess.run(["/bin/sh"], input=restart, text=True, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_partial_quiesce_failure_resumes_apps_and_releases_owned_lock(self):
         runtime = home._runtime_functions()

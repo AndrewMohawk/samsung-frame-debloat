@@ -550,6 +550,14 @@ SURFACE_DLL = "/opt/usr/apps/com.samsung.tv.coba.edenview/shared/res/ViewPluginP
 CSFS_DATA = "/opt/usr/home/owner/apps_rw/com.samsung.tv.csfs/data"
 SURFACE_THEME = f"{CSFS_DATA}/frame-home-theme"
 SURFACE_HASHES = {
+    "ViewPluginPageFrameSurface.dll": "644231addf148e6a7bf503dcfbe59695dcaa598aedb1c89a21c09b2c046be6fe",
+    "gallery-artwork.jpg": "6730ec291958ed2d45497b94e85834636b1dba96a42a72fc4b825915bd7727f4",
+    "live-tv.png": "fee74d1990ebd01070042139943c4acf95e8e959188d4ffa5658ad032bf241d1",
+}
+# The one supported in-place predecessor is the source-owned bundle shipped by
+# origin/main at bf46ea4.  Keep this explicit: accepting arbitrary old bundle
+# metadata would turn an upgrade into an unbounded trust decision.
+PREVIOUS_SURFACE_HASHES = {
     "ViewPluginPageFrameSurface.dll": "81bf5f7af93f9082c89c41b8a1422a52e3bb94cdd1dc2219965bf6441633b120",
     "gallery-artwork.jpg": "a2c6fb940277cb67dae509693a0c2295b3179f8fe39e6dcc2a5ab778c2491e21",
     "live-tv.png": "54f394f0bff2f6a6e536386e6299df444b1b9da05ce5ab4b80bfab10ffe48b68",
@@ -597,10 +605,12 @@ def _validate_metadata(value: object, original: bool = False) -> dict:
     return value
 
 
-def _validate_profile(value: object) -> dict:
+def _validate_profile(value: object, bundle: dict[str, str] | None = None) -> dict:
+    allowed_bundles = (SURFACE_HASHES, PREVIOUS_SURFACE_HASHES) if bundle is None else (bundle,)
     if (not isinstance(value, dict) or set(value) != {"schema", "kind", "bundle", "originals", "data_parent"}
             or type(value["schema"]) is not int or value["schema"] != 3
-            or value["kind"] != "frame-surface" or value["bundle"] != SURFACE_HASHES
+            or value["kind"] != "frame-surface"
+            or not any(value["bundle"] == candidate for candidate in allowed_bundles)
             or not isinstance(value["originals"], dict) or set(value["originals"]) != set(SURFACE_FILES)):
         raise HomeError("Home surface manifest does not match this release")
     _validate_metadata(value["data_parent"])
@@ -612,7 +622,12 @@ def _validate_profile(value: object) -> dict:
 
 def _profile(originals: dict, data_parent: dict) -> dict:
     return _validate_profile({"schema": 3, "kind": "frame-surface", "bundle": SURFACE_HASHES,
-                              "originals": originals, "data_parent": data_parent})
+                              "originals": originals, "data_parent": data_parent}, SURFACE_HASHES)
+
+
+def _current_profile(profile: dict) -> dict:
+    profile = _validate_profile(profile)
+    return _profile(profile["originals"], profile["data_parent"])
 
 
 def _manifest_bytes(profile: dict) -> bytes:
@@ -751,7 +766,8 @@ publish() {{
 '''
 
 
-def _runtime_functions() -> str:
+def _previous_runtime_functions() -> str:
+    """Return the exact process-control block shipped with the predecessor."""
     return '''app_pids() {
   ps_output=$(ps -eo pid,args) || return 1
   printf '%s\n' "$ps_output" | awk -v app="$1" '{for(i=2;i<=NF;i++) if($i==app){print $1;break}}'
@@ -816,6 +832,100 @@ restart() {
 '''
 
 
+def _runtime_functions() -> str:
+    return '''app_pids() {
+  app_target=$1
+  app_attempt=1
+  while :; do
+    if app_matches=$(grep -lFzx "$app_target" /proc/[0-9]*/cmdline 2>/dev/null); then
+      break
+    else
+      app_rc=$?
+      test "$app_rc" = 1 && return 0
+      test "$app_attempt" -ge 5 && return 1
+      app_attempt=$((app_attempt + 1))
+      sleep 0.01
+    fi
+  done
+  for app_cmdline in $app_matches; do
+    case "$app_cmdline" in /proc/*/cmdline) ;; *) return 1 ;; esac
+    app_pid=${app_cmdline#/proc/}; app_pid=${app_pid%/cmdline}
+    case "$app_pid" in ''|*[!0-9]*) return 1 ;; esac
+    printf '%s\n' "$app_pid"
+  done
+}
+csfs_app=/opt/usr/apps/com.samsung.tv.csfs/bin/csfs.dll
+home_app=/opt/usr/apps/com.samsung.tv.home.media/bin/HomeMedia.dll
+stop_started=0
+apps_absent() {
+  absent_csfs=$(app_pids "$csfs_app") || return 1
+  absent_home=$(app_pids "$home_app") || return 1
+  test -z "$absent_csfs$absent_home"
+}
+quiesce() {
+  stop_started=1
+  app_launcher -k com.samsung.tv.home.media -u 5001 >/dev/null 2>&1 || true
+  app_launcher -k com.samsung.tv.csfs -u 5001 >/dev/null 2>&1 || true
+  attempt=0
+  quiet=0
+  while test "$attempt" -lt 40; do
+    remaining=$(app_pids "$csfs_app") || return 1
+    other=$(app_pids "$home_app") || return 1
+    set -- $remaining; test "$#" -le 1 || return 1
+    set -- $other; test "$#" -le 1 || return 1
+    if test -z "$remaining$other"; then
+      quiet=$((quiet + 1))
+      test "$quiet" -ge 2 && return 0
+    else
+      quiet=0
+      if test -n "$remaining"; then
+        app_launcher -k com.samsung.tv.csfs -u 5001 >/dev/null 2>&1 || true
+      fi
+      if test -n "$other"; then
+        app_launcher -k com.samsung.tv.home.media -u 5001 >/dev/null 2>&1 || true
+      fi
+      if test "$attempt" -lt 30; then signal_name=TERM; else signal_name=KILL; fi
+      for pid in $remaining; do
+        current=$(app_pids "$csfs_app") || return 1
+        case " $current " in *" $pid "*) kill -"$signal_name" "$pid" 2>/dev/null || true ;; esac
+      done
+      for pid in $other; do
+        current=$(app_pids "$home_app") || return 1
+        case " $current " in *" $pid "*) kill -"$signal_name" "$pid" 2>/dev/null || true ;; esac
+      done
+    fi
+    attempt=$((attempt + 1)); sleep 0.2
+  done
+  return 1
+}
+restart() {
+  restart_mode=${1:-normal}
+  case "$restart_mode" in normal) apps_absent || return 1 ;; recovery) ;; *) return 1 ;; esac
+  new_csfs=$(app_pids "$csfs_app") || return 1
+  set -- $new_csfs
+  case "$#" in
+    0) app_launcher -s com.samsung.tv.csfs -u 5001 entry_point cold_booting ICULoadDisable ICULoadDisable __K_BG_LAUNCH enable __K_EX_FORCE_BOOST enable || return 1
+       sleep 4 || return 1 ;;
+    1) ;;
+    *) return 1 ;;
+  esac
+  new_home=$(app_pids "$home_app") || return 1
+  set -- $new_home
+  case "$#" in
+    0) app_launcher -s com.samsung.tv.home.media -u 5001 || return 1
+       sleep 7 || return 1 ;;
+    1) ;;
+    *) return 1 ;;
+  esac
+  new_csfs=$(app_pids "$csfs_app") || return 1
+  set -- $new_csfs; test "$#" = 1 || return 1
+  new_home=$(app_pids "$home_app") || return 1
+  set -- $new_home; test "$#" = 1 || return 1
+  stop_started=0
+}
+'''
+
+
 def _mutation_context(token: str | None = None, owns: bool = False) -> str:
     if token is None:
         entry = '''if test "$#" -gt 0; then
@@ -839,7 +949,7 @@ mutation_exit() {
     recovery_rc=$?
     if test "$recovery_rc" -ne 0; then mutation_rc=97; fi
     if test "${stop_started:-0}" = 1; then
-      restart
+      restart recovery
       resume_rc=$?
       if test "$resume_rc" -ne 0; then
         printf 'Home/CSFS resume is unproven; managed backups retained\\n' >&2
@@ -856,6 +966,15 @@ mutation_exit() {
 }
 trap mutation_exit EXIT
 '''
+
+
+def _previous_mutation_context(token: str | None = None, owns: bool = False) -> str:
+    """Return the predecessor context, whose failure restart had no mode."""
+    current = _mutation_context(token, owns)
+    previous = current.replace("      restart recovery\n", "      restart\n", 1)
+    if previous == current:
+        raise AssertionError("current mutation context no longer contains the predecessor delta")
+    return previous
 
 
 def _acquire_mutation(transport: TlsRootTransport) -> str:
@@ -903,8 +1022,8 @@ def _legacy_clean_guards(include_directory: bool = True) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _surface_bundle_checks() -> str:
-    lines = [f'regular "$p/{name}"; test "$(digest "$p/{name}")" = {digest}' for name, digest in SURFACE_HASHES.items()]
+def _surface_bundle_checks(bundle: dict[str, str] = SURFACE_HASHES) -> str:
+    lines = [f'regular "$p/{name}"; test "$(digest "$p/{name}")" = {digest}' for name, digest in bundle.items()]
     lines.append('metadata_matches "$p" 0 0 755 User::Home')
     lines.append('metadata_matches "$p/ViewPluginPageFrameSurface.dll" 0 0 644 User::Home')
     return "\n".join(lines) + "\n"
@@ -924,10 +1043,14 @@ def _surface_original_checks(profile: dict) -> str:
                    for name, original in sorted(profile["originals"].items()))
 
 
-def _surface_file_guards(profile: dict) -> str:
+def _surface_file_guards(profile: dict, bundle: dict[str, str] | None = None,
+                         allow_previous: bool = False) -> str:
+    bundle = profile["bundle"] if bundle is None else bundle
     lines = []
     for name, original in sorted(profile["originals"].items()):
-        allowed = ([SURFACE_HASHES[name]] if name in SURFACE_HASHES else [_sha(f"{theme}\n".encode()) for theme in THEMES])
+        allowed = ([bundle[name]] if name in bundle else [_sha(f"{theme}\n".encode()) for theme in THEMES])
+        if allow_previous and name in PREVIOUS_SURFACE_HASHES:
+            allowed.append(PREVIOUS_SURFACE_HASHES[name])
         if original is not None:
             allowed.append(original["sha256"])
         lines.append(f'''target="$data/{name}"
@@ -940,13 +1063,14 @@ fi
     return "".join(lines)
 
 
-def _surface_plugin_guard(require_readonly: bool = True) -> str:
+def _surface_plugin_guard(require_readonly: bool = True,
+                          bundle: dict[str, str] = SURFACE_HASHES) -> str:
     return f'''test ! -L "$plugin"
 plugin_mounts=$(mount_count "$plugin")
 case "$plugin_mounts" in
   1)
     regular "$plugin"
-    test "$(digest "$plugin")" = {SURFACE_HASHES['ViewPluginPageFrameSurface.dll']}
+    test "$(digest "$plugin")" = {bundle['ViewPluginPageFrameSurface.dll']}
     {'readonly_mount "$plugin"' if require_readonly else 'one_mount "$plugin"'}
     same_inode "$p/ViewPluginPageFrameSurface.dll" "$plugin"
     ;;
@@ -962,13 +1086,13 @@ esac
 '''
 
 
-def _active_checks() -> str:
+def _active_checks(bundle: dict[str, str] = SURFACE_HASHES) -> str:
     lines = ['readonly_mount "$plugin"', 'same_inode "$p/ViewPluginPageFrameSurface.dll" "$plugin"',
-             f'test "$(digest "$plugin")" = {SURFACE_HASHES["ViewPluginPageFrameSurface.dll"]}']
+             f'test "$(digest "$plugin")" = {bundle["ViewPluginPageFrameSurface.dll"]}']
     for name in SURFACE_FILES:
         lines.append(f'regular "$data/{name}"; metadata_matches "$data/{name}" 5001 1051 660 {CSFS_LABEL}')
         if name != "frame-home-theme":
-            lines.append(f'test "$(digest "$data/{name}")" = {SURFACE_HASHES[name]}')
+            lines.append(f'test "$(digest "$data/{name}")" = {bundle[name]}')
     lines.append(f'case "$(cat "$data/frame-home-theme")" in {"|".join(THEMES)}) ;; *) exit 78 ;; esac')
     return "\n".join(lines) + "\n"
 
@@ -980,11 +1104,14 @@ def _rollback_postconditions(profile: dict) -> str:
     return result + "printf 'Home restoration postconditions verified\\n'\n"
 
 
-def home_apply_script(profile: dict) -> str:
-    _validate_profile(profile)
-    return (_surface_header() + _runtime_functions() + _mutation_context() + _parent_guard(profile)
-            + _legacy_clean_guards() + _surface_bundle_checks() + _surface_original_checks(profile)
-            + 'quiesce\n' + _parent_guard(profile) + _surface_plugin_guard() + _surface_file_guards(profile) + f'''
+def _home_apply_script(profile: dict, bundle: dict[str, str], runtime: str,
+                       mutation: str, phased_restart: bool,
+                       allow_previous: bool = False) -> str:
+    _validate_profile(profile, bundle)
+    result = (_surface_header() + runtime + mutation + _parent_guard(profile)
+              + _legacy_clean_guards() + _surface_bundle_checks(bundle) + _surface_original_checks(profile)
+              + 'quiesce\n' + _parent_guard(profile) + _surface_plugin_guard(bundle=bundle)
+              + _surface_file_guards(profile, bundle, allow_previous) + f'''
 theme=$(cat "$p/theme")
 case "$theme" in {'|'.join(THEMES)}) ;; *) exit 78 ;; esac
 if test -f "$data/frame-home-theme"; then
@@ -1006,21 +1133,38 @@ if no_mount "$plugin"; then
   mount --bind "$p/ViewPluginPageFrameSurface.dll" "$plugin"
   mount -o remount,bind,ro,nosuid,nodev "$plugin"
 fi
-''' + _parent_guard(profile) + _active_checks() + 'restart\n'
-            + _parent_guard(profile) + _active_checks() + "printf 'home surface active\\n'\n")
+''' + _parent_guard(profile) + _active_checks(bundle))
+    if phased_restart:
+        return (result + "printf 'HOME_APPLY_PHASE=mounted\\n'\nrestart\n"
+                + "printf 'HOME_APPLY_PHASE=restart-complete\\n'\n"
+                + _parent_guard(profile) + _active_checks(bundle)
+                + "printf 'HOME_APPLY_PHASE=verified\\n'\n"
+                + "printf 'home surface active\\n'\n")
+    return result + 'restart\n' + _parent_guard(profile) + _active_checks(bundle) + "printf 'home surface active\\n'\n"
 
 
-def home_rollback_script(profile: dict) -> str:
-    _validate_profile(profile)
+def home_apply_script(profile: dict) -> str:
+    return _home_apply_script(profile, SURFACE_HASHES, _runtime_functions(), _mutation_context(), True, True)
+
+
+def _previous_home_apply_script(profile: dict) -> str:
+    return _home_apply_script(profile, PREVIOUS_SURFACE_HASHES, _previous_runtime_functions(),
+                              _previous_mutation_context(), False)
+
+
+def _home_rollback_script(profile: dict, bundle: dict[str, str], runtime: str,
+                          mutation: str, allow_previous: bool = False) -> str:
+    _validate_profile(profile, bundle)
     restore = []
     for name, original in sorted(profile["originals"].items()):
         if original is None:
             restore.append(f'check_parent; test ! -L "$data/{name}"; if test -e "$data/{name}"; then regular "$data/{name}"; rm -- "$data/{name}"; fi')
         else:
             restore.append(f'publish "$p/originals/{name}" "$data/{name}" {original["uid"]} {original["gid"]} {original["mode"]} {shlex.quote(original["label"])}')
-    return (_surface_header() + _runtime_functions() + _mutation_context() + _parent_guard(profile)
-            + _surface_bundle_checks() + _surface_original_checks(profile) + 'quiesce\n'
-            + _parent_guard(profile) + _surface_plugin_guard(require_readonly=False) + _surface_file_guards(profile) + f'''
+    return (_surface_header() + runtime + mutation + _parent_guard(profile)
+            + _surface_bundle_checks(bundle) + _surface_original_checks(profile) + 'quiesce\n'
+            + _parent_guard(profile) + _surface_plugin_guard(require_readonly=False, bundle=bundle)
+            + _surface_file_guards(profile, bundle, allow_previous) + f'''
 if one_mount "$plugin"; then umount "$plugin"; fi
 no_mount "$plugin"
 if test -e "$plugin"; then
@@ -1033,6 +1177,15 @@ fi
             + 'restart\n' + "printf 'home surface rolled back\\n'\n")
 
 
+def home_rollback_script(profile: dict) -> str:
+    return _home_rollback_script(profile, SURFACE_HASHES, _runtime_functions(), _mutation_context(), True)
+
+
+def _previous_home_rollback_script(profile: dict) -> str:
+    return _home_rollback_script(profile, PREVIOUS_SURFACE_HASHES, _previous_runtime_functions(),
+                                 _previous_mutation_context())
+
+
 def _prepared_surface_manifest(state_directory: Path) -> Path:
     return state_directory / "home" / "surface-manifest.json"
 
@@ -1042,7 +1195,7 @@ def _surface_preflight() -> str:
 test -d "$data"; test ! -L "$data"
 test -d {SURFACE_DLL.rsplit('/', 1)[0]}
 absent "$plugin"; no_mount "$plugin"
-for command in sha256sum stat mount umount chsmack chown mktemp cp mv ls ps kill od tr; do command -v "$command" >/dev/null; done
+for command in sha256sum stat mount umount chsmack chown mktemp cp mv ls ps kill od tr grep; do command -v "$command" >/dev/null; done
 mv_help=$(mv --help 2>&1)
 case "$mv_help" in *-T*) ;; *) exit 78 ;; esac
 ps -eo pid,args >/dev/null
@@ -1106,8 +1259,16 @@ def prepare_home(transport: TlsRootTransport, state_directory: Path, dotnet: str
 
 
 def _script_payloads(profile: dict) -> dict[str, bytes]:
-    return {"home-apply.sh": home_apply_script(profile).encode(),
-            "home-rollback.sh": home_rollback_script(profile).encode(),
+    profile = _validate_profile(profile)
+    if profile["bundle"] == SURFACE_HASHES:
+        apply = home_apply_script(profile)
+        rollback = home_rollback_script(profile)
+    elif profile["bundle"] == PREVIOUS_SURFACE_HASHES:
+        apply = _previous_home_apply_script(profile)
+        rollback = _previous_home_rollback_script(profile)
+    else:  # _validate_profile keeps this branch unreachable and explicit.
+        raise HomeError("Home surface manifest does not match this release")
+    return {"home-apply.sh": apply.encode(), "home-rollback.sh": rollback.encode(),
             "home-postrollback.sh": _rollback_postconditions(profile).encode()}
 
 
@@ -1116,17 +1277,145 @@ def _validate_script_lines(profile: dict) -> str:
                    for name, data in _script_payloads(profile).items())
 
 
+def _manifest_check(profile: dict) -> str:
+    return f'regular "$p/manifest.json"; test "$(digest "$p/manifest.json")" = {_sha(_manifest_bytes(profile))}\n'
+
+
+def _upgrade_install_action(predecessor: dict, profile: dict, payloads: dict[str, bytes],
+                            token: str, stage: str) -> str:
+    previous = stage + ".previous"
+    checks = "".join(
+        f'regular {stage}/{name}; test "$(digest {stage}/{name})" = {_sha(data)}\n'
+        for name, data in payloads.items()
+    )
+    prepared_checks = "".join(
+        f'regular {stage}/{name}; test "$(digest {stage}/{name})" = {_sha(data)}\n'
+        for name, data in payloads.items() if name != "theme"
+    )
+    prepared_checks += f'''regular {stage}/theme
+case "$(cat {stage}/theme)" in {'|'.join(THEMES)}) ;; *) exit 78 ;; esac
+test "$(cat {stage}/theme)" = "$upgrade_theme"
+'''
+    copied_backups = []
+    for name, original in sorted(predecessor["originals"].items()):
+        if original is None:
+            copied_backups.append(f'absent "$p/originals/{name}"; absent "{stage}/originals/{name}"')
+        else:
+            copied_backups.extend([
+                _metadata_check(f"$p/originals/{name}", original).rstrip(),
+                f'cp "$p/originals/{name}" {stage}/originals/{name}',
+                f'chown {original["uid"]}:{original["gid"]} {stage}/originals/{name}',
+                f'chmod {original["mode"]} {stage}/originals/{name}',
+                f'chsmack -a {shlex.quote(original["label"])} {stage}/originals/{name}',
+                _metadata_check(f"{stage}/originals/{name}", original).rstrip(),
+            ])
+    predecessor_directory = (_manifest_check(predecessor) + _surface_bundle_checks(PREVIOUS_SURFACE_HASHES)
+                             + _surface_original_checks(predecessor) + _validate_script_lines(predecessor))
+    predecessor_live = (_surface_plugin_guard(require_readonly=False, bundle=PREVIOUS_SURFACE_HASHES)
+                        + _surface_file_guards(predecessor, PREVIOUS_SURFACE_HASHES))
+    current_directory = (_manifest_check(profile) + _surface_bundle_checks(SURFACE_HASHES)
+                         + _surface_original_checks(profile) + _validate_script_lines(profile))
+    transition_live = (_surface_plugin_guard(require_readonly=False, bundle=SURFACE_HASHES)
+                       + _surface_file_guards(profile, SURFACE_HASHES, True))
+    apply_hash = _sha(payloads["home-apply.sh"])
+    previous_apply_hash = _sha(_script_payloads(predecessor)["home-apply.sh"])
+    return (_surface_header() + _runtime_functions() + _mutation_context(token, owns=True) + f'''old_moved=0
+current_installed=0
+old_unmounted=0
+upgrade_committed=0
+upgrade_theme=
+mutation_recover() {{
+  if test "$upgrade_committed" = 1; then
+    rm -f -- "$p/.mutation-running" {stage}/.mutation-running {previous}/.mutation-running
+    return 0
+  fi
+  (
+    set -eu
+    if test "$current_installed" = 1; then
+''' + _parent_guard(profile) + current_directory + transition_live + f'''      case "$(cat "$p/theme")" in {'|'.join(THEMES)}) ;; *) exit 78 ;; esac
+      test "$(cat "$p/theme")" = "$upgrade_theme"
+      quiesce
+''' + _parent_guard(profile) + current_directory + transition_live + f'''      test "$(cat "$p/theme")" = "$upgrade_theme"
+      if one_mount "$plugin"; then umount "$plugin"; fi
+      no_mount "$plugin"
+      absent {stage}
+      mv -T "$p" {stage}
+    fi
+    if test "$old_moved" = 1; then
+      test -d {previous}; test ! -L {previous}
+      absent "$p"
+      mv -T {previous} "$p"
+    fi
+    if test "$old_moved" = 1 || test "$old_unmounted" = 1; then
+''' + _parent_guard(predecessor) + predecessor_directory
+            + _surface_plugin_guard(require_readonly=False, bundle=PREVIOUS_SURFACE_HASHES)
+            + _surface_file_guards(profile, SURFACE_HASHES, True) + f'''      case "$upgrade_theme" in {'|'.join(THEMES)}) ;; *) exit 78 ;; esac
+      test "$(cat "$p/theme")" = "$upgrade_theme"
+      quiesce
+''' + _parent_guard(predecessor) + _surface_file_guards(profile, SURFACE_HASHES, True) + f'''      publish "$p/gallery-artwork.jpg" "$data/gallery-artwork.jpg" 5001 1051 660 {CSFS_LABEL}
+      publish "$p/live-tv.png" "$data/live-tv.png" 5001 1051 660 {CSFS_LABEL}
+      publish "$p/theme" "$data/frame-home-theme" 5001 1051 660 {CSFS_LABEL}
+      run_checked "$p/home-apply.sh" {previous_apply_hash} "$mutation_token"
+''' + _parent_guard(predecessor) + _active_checks(PREVIOUS_SURFACE_HASHES) + f'''      rm -rf -- {stage}
+    fi
+    rm -f -- "$p/.mutation-running" {stage}/.mutation-running {previous}/.mutation-running
+  )
+}}
+printf '%s\n' "$$" > {stage}/.mutation-running
+''' + _parent_guard(predecessor) + checks + _legacy_clean_guards()
+            + predecessor_directory + predecessor_live + f'''case "$(cat "$p/theme")" in {'|'.join(THEMES)}) ;; *) exit 78 ;; esac
+upgrade_theme=$(cat "$p/theme")
+mkdir -m 700 {stage}/originals
+''' + "\n".join(copied_backups) + f'''
+chmod 755 {stage}
+chown 0:0 {stage} {stage}/ViewPluginPageFrameSurface.dll
+chmod 644 {stage}/ViewPluginPageFrameSurface.dll
+chsmack -a User::Home {stage} {stage}/ViewPluginPageFrameSurface.dll
+chmod 700 {stage}/home-apply.sh {stage}/home-rollback.sh {stage}/home-postrollback.sh
+printf '%s\n' "$upgrade_theme" > {stage}/theme
+quiesce
+''' + _parent_guard(predecessor) + prepared_checks + _legacy_clean_guards()
+            + predecessor_directory + predecessor_live + f'''test "$(cat "$p/theme")" = "$upgrade_theme"
+if one_mount "$plugin"; then umount "$plugin"; old_unmounted=1; fi
+no_mount "$plugin"
+absent {previous}
+mv -T "$p" {previous}
+old_moved=1
+mv -T {stage} "$p"
+current_installed=1
+run_checked "$p/home-apply.sh" {apply_hash} "$mutation_token"
+''' + _parent_guard(profile) + _active_checks(SURFACE_HASHES) + f'''rm -f -- "$p/.mutation-running"
+upgrade_committed=1
+rm -rf -- {previous}
+printf 'Home surface postconditions verified\n'
+''')
+
+
 def install_prepared_home(transport: TlsRootTransport, state_directory: Path) -> None:
-    profile = _parse_manifest(_prepared_surface_manifest(state_directory).read_bytes())
+    prepared = _parse_manifest(_prepared_surface_manifest(state_directory).read_bytes())
+    upgrade = prepared["bundle"] == PREVIOUS_SURFACE_HASHES
+    profile = _current_profile(prepared)
     payloads = {**surface_assets(), "manifest.json": _manifest_bytes(profile), "theme": b"gallery\n", **_script_payloads(profile)}
     token = _acquire_mutation(transport)
     stage = f"/opt/frame-debloat-home-stage-{secrets.token_hex(6)}"
     _home_stage_journal(state_directory, stage, False)
-    transport.run(f"set -eu; test ! -e {PERSISTENT}; test ! -L {PERSISTENT}; test ! -e {LEGACY_PERSISTENT}; "
-                  f"mkdir -m 700 {stage}; printf 'pending\\n' > {stage}/.mutation-running")
+    if upgrade:
+        transport.run(f"set -eu; test -d {PERSISTENT}; test ! -L {PERSISTENT}; "
+                      f"test ! -e {PERSISTENT}/.mutation-running; test ! -e {LEGACY_PERSISTENT}; "
+                      f"test ! -e {stage}.previous; test ! -L {stage}.previous; "
+                      f"mkdir -m 700 {stage}; printf 'pending\\n' > {stage}/.mutation-running")
+    else:
+        transport.run(f"set -eu; test ! -e {PERSISTENT}; test ! -L {PERSISTENT}; test ! -e {LEGACY_PERSISTENT}; "
+                      f"mkdir -m 700 {stage}; printf 'pending\\n' > {stage}/.mutation-running")
     try:
         for name, data in payloads.items():
             write_remote_file(transport, f"{stage}/{name}", data)
+        if upgrade:
+            action = _upgrade_install_action(prepared, profile, payloads, token, stage)
+            if "Home surface postconditions verified" not in transport.run(action):
+                raise HomeError("Home surface upgrade returned an unexpected result")
+            _home_stage_journal(state_directory, stage, True)
+            return
         checks = "".join(f'regular {stage}/{name}; test "$(digest {stage}/{name})" = {_sha(data)}\n' for name, data in payloads.items())
         backups = []
         for name, original in sorted(profile["originals"].items()):
@@ -1222,9 +1511,13 @@ fi
     if output.strip() != "HOME_FORMAT=surface":
         raise HomeError("Home state inspection returned an unexpected result")
     profile = _read_surface_manifest(transport)
-    command = (_surface_header() + 'absent "$mutation_lock"\n' + _parent_guard(profile) + _legacy_clean_guards() + _surface_bundle_checks()
+    bundle = profile["bundle"]
+    allow_previous = bundle == SURFACE_HASHES
+    command = (_surface_header() + 'absent "$mutation_lock"\n' + _parent_guard(profile) + _legacy_clean_guards()
+               + _manifest_check(profile) + _surface_bundle_checks(bundle)
                + _surface_original_checks(profile) + _validate_script_lines(profile)
-               + _surface_plugin_guard(require_readonly=False) + _surface_file_guards(profile) + '''
+               + _surface_plugin_guard(require_readonly=False, bundle=bundle)
+               + _surface_file_guards(profile, bundle, allow_previous) + '''
 theme=$(cat "$p/theme")
 case "$theme" in gallery|cinema) ;; *) exit 78 ;; esac
 if no_mount "$plugin"; then
@@ -1232,7 +1525,7 @@ if no_mount "$plugin"; then
   printf 'HOME_STATE=recoverable\\n'
   exit 0
 fi
-''' + 'if /bin/sh -c ' + shlex.quote(_surface_header() + _parent_guard(profile) + _active_checks())
+''' + 'if /bin/sh -c ' + shlex.quote(_surface_header() + _parent_guard(profile) + _active_checks(bundle))
                + " >/dev/null 2>&1; then absent \"$mutation_lock\"; printf 'HOME_STATE=managed\\n'; else absent \"$mutation_lock\"; printf 'HOME_STATE=recoverable\\n'; fi\n")
     result = transport.run(command).strip()
     if result == "HOME_STATE=managed":
@@ -1265,7 +1558,9 @@ def set_home_theme(transport: TlsRootTransport, theme: str) -> None:
         raise HomeError(f"unknown Home theme: {theme}")
     previous = get_home_theme(transport)
     profile = _read_surface_manifest(transport)
-    apply_hash = _sha(home_apply_script(profile).encode())
+    bundle = profile["bundle"]
+    allow_previous = bundle == SURFACE_HASHES
+    apply_hash = _sha(_script_payloads(profile)["home-apply.sh"])
     token = _acquire_mutation(transport)
     command = (_surface_header() + _runtime_functions() + _mutation_context(token, owns=True) + _parent_guard(profile)
                + _validate_script_lines(profile) + f'''
@@ -1286,7 +1581,7 @@ mutation_recover() {{
   return 0
 }}
 quiesce
-''' + _parent_guard(profile) + _surface_file_guards(profile) + f'''
+''' + _parent_guard(profile) + _surface_file_guards(profile, bundle, allow_previous) + f'''
 test "$(cat "$data/frame-home-theme")" = "$previous"
 printf '%s\\n' {shlex.quote(theme)} > "$p/theme.next"
 changed=1
@@ -1294,7 +1589,7 @@ publish "$p/theme.next" "$data/frame-home-theme" 5001 1051 660 {CSFS_LABEL}
 changed_identity=$published_identity
 mv -T "$p/theme.next" "$p/theme"
 run_checked "$p/home-apply.sh" {apply_hash} "$mutation_token"
-''' + _active_checks() + f'''test "$(cat "$data/frame-home-theme")" = {shlex.quote(theme)}
+''' + _active_checks(bundle) + f'''test "$(cat "$data/frame-home-theme")" = {shlex.quote(theme)}
 printf 'HOME_THEME={theme}\\n'
 ''')
     # The restore script only owns the exact value installed by this invocation.
@@ -1307,7 +1602,7 @@ printf '%s\\n' {shlex.quote(previous)} > "$p/theme.restore"
 publish "$p/theme.restore" "$data/frame-home-theme" 5001 1051 660 {CSFS_LABEL}
 mv -T "$p/theme.restore" "$p/theme"
 run_checked "$p/home-apply.sh" {apply_hash} "$mutation_token"
-''' + _active_checks() + f'test "$(cat "$data/frame-home-theme")" = {shlex.quote(previous)}\n')
+''' + _active_checks(bundle) + f'test "$(cat "$data/frame-home-theme")" = {shlex.quote(previous)}\n')
     # Store the bounded recovery program privately; validate it before execution.
     write_remote_file(transport, f"{PERSISTENT}/theme-restore.sh", restore.encode())
     command = command.replace('/bin/sh "$p/theme-restore.sh"', f'run_checked "$p/theme-restore.sh" {_sha(restore.encode())}')

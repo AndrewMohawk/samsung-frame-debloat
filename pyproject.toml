@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "samsung-frame-debloat"
-version = "0.5.0"
+version = "0.5.1"
 description = "Capability-gated root bootstrap and debloat controls for Tizen 9 Samsung TVs"
 readme = "README.md"
 requires-python = ">=3.10"

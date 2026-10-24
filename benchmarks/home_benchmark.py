@@ -2534,20 +2534,18 @@ class BenchmarkRun:
             read_only_maximum_attempts_per_command=READ_ONLY_MAX_ATTEMPTS,
             read_only_retry_delays_seconds=list(READ_ONLY_RETRY_DELAYS_S),
         )
+        required_before_state = "managed"
         for block, order in enumerate(orders):
             for position, condition in enumerate(order):
-                if self.options.protocol == "paired":
-                    required_before_state = (
-                        "managed" if condition == "stock" else "recoverable"
-                    )
-                    self.run_phase(
-                        block,
-                        position,
-                        condition,
-                        required_before_state=required_before_state,
-                    )
-                else:
-                    self.run_phase(block, position, condition)
+                self.run_phase(
+                    block,
+                    position,
+                    condition,
+                    required_before_state=required_before_state,
+                )
+                required_before_state = (
+                    "managed" if condition == "managed" else "recoverable"
+                )
 
     def restore(self) -> None:
         self.restoration["attempted"] = True
@@ -2801,6 +2799,7 @@ class BenchmarkRun:
             for block in range(self.options.blocks)
         ]
         block_differences: list[dict[str, Any]] = []
+        adjacent_phase_pair_differences: list[dict[str, Any]] = []
         for block, expected_order in enumerate(orders):
             block_phases = sorted(
                 (phase for phase in self.phases if phase["block"] == block),
@@ -2834,6 +2833,34 @@ class BenchmarkRun:
                     medians[condition] = statistics.median(values)
                 item[f"{metric}_stock_minus_managed"] = medians["stock"] - medians["managed"]
             block_differences.append(item)
+            if cold_home and self.options.protocol == "mirrored":
+                for first_position in (0, 2):
+                    pair_phases = block_phases[first_position : first_position + 2]
+                    pair_metrics = (
+                        "cold_start_to_opaque_wall_ms",
+                        "cold_start_dispatch_to_return_wall_ms",
+                    )
+                    phase_medians = {
+                        phase["condition"]: {
+                            metric: statistics.median(
+                                trial["home"][metric] for trial in phase["trials"]
+                            )
+                            for metric in pair_metrics
+                        }
+                        for phase in pair_phases
+                    }
+                    pair_item: dict[str, Any] = {
+                        "block": block,
+                        "positions": [first_position, first_position + 1],
+                        "order": f"{pair_phases[0]['condition']}-first",
+                        "phase_medians_ms": phase_medians,
+                    }
+                    for metric in pair_metrics:
+                        pair_item[f"{metric}_stock_minus_managed"] = (
+                            phase_medians["stock"][metric]
+                            - phase_medians["managed"][metric]
+                        )
+                    adjacent_phase_pair_differences.append(pair_item)
         if cold_home:
             phase_process_identity = [
                 {
@@ -2874,7 +2901,7 @@ class BenchmarkRun:
             "Same boot and one television; no cross-device or cross-boot inference.",
             "Stock means only the Samsung Home surface was restored; all other managed debloat controls stayed fixed.",
             endpoint_limit,
-            "The benchmark reports descriptive distributions and paired block differences, not statistical significance.",
+            "The benchmark reports descriptive distributions and within-block stock-minus-managed differences, not statistical significance.",
         ]
         if cold_home:
             interpretation_limits.insert(
@@ -2932,6 +2959,9 @@ class BenchmarkRun:
             "within_block_difference_complete_blocks": [
                 item["block"] for item in block_differences
             ],
+            "adjacent_phase_pair_median_differences_ms": (
+                adjacent_phase_pair_differences
+            ),
             "phase_process_identity": phase_process_identity,
             "restoration": self.restoration,
             "errors": self.errors,
@@ -2992,8 +3022,10 @@ def validate_args(args: argparse.Namespace) -> Options:
     if not 1 <= args.blocks <= 10:
         raise BenchmarkError("--blocks must be between 1 and 10")
     if args.cold_home:
-        if args.protocol != "paired" or args.blocks != 1:
-            raise BenchmarkError("--cold-home requires exactly one --protocol paired block")
+        if args.protocol == "paired" and args.blocks != 1:
+            raise BenchmarkError(
+                "--cold-home with --protocol paired requires exactly one block"
+            )
         if args.warmups != 1:
             raise BenchmarkError("--cold-home requires exactly one discarded warmup")
         if not 1 <= args.trials <= 20:
@@ -3080,12 +3112,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="paired low-churn blocks or advanced mirrored four-position blocks",
     )
     parser.add_argument("--blocks", type=int, default=1, help="number of protocol blocks")
-    parser.add_argument("--trials", type=int, default=4, help="even trials per condition position")
+    parser.add_argument(
+        "--trials",
+        type=int,
+        default=4,
+        help="measured trials per condition position; full mode requires an even count",
+    )
     parser.add_argument("--warmups", type=int, default=1, help="discarded full warmup trials per condition position")
     parser.add_argument(
         "--cold-home",
         action="store_true",
-        help="one-block paired cold CSFS renderer restart trial",
+        help="cold CSFS renderer restart trials; paired uses one block and mirrored supports multiple blocks",
     )
     parser.add_argument("--poll-ms", type=int, default=25, help="fixed opaque-predicate sleep between polls")
     parser.add_argument("--opaque-timeout", type=Decimal, default=Decimal("6"), help="endpoint timeout in seconds")

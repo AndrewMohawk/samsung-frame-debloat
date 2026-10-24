@@ -16,11 +16,23 @@ internal static class NativeContinueWatchingTraversal
 
         IReadOnlyList<IReadOnlyList<TileViewModel>> top =
             ((ListViewModel)vm).GetDataList();
-        Tile row = UniqueExact(top, "d/continuewatchrow", "d/continuewatchrow");
-        if (row == null) return Array.Empty<Tile>();
+        if (!TryFindUniqueExact(top,
+            "d/continuewatchrow", "d/continuewatchrow",
+            out TileViewModel rowViewModel,
+            out int groupIndex,
+            out int itemIndex))
+        {
+            return Array.Empty<Tile>();
+        }
 
+        Tile row = rowViewModel.Tile;
         MultiLayerViewModel layerModel = vm.GetLayerViewModel(row);
-        if (layerModel == null) return Array.Empty<Tile>();
+        if (layerModel == null)
+        {
+            vm.SetParentTile(row, groupIndex, itemIndex);
+            layerModel = vm.GetLayerViewModel(row);
+            if (layerModel == null) return Array.Empty<Tile>();
+        }
 
         ListViewModel rowModel = (ListViewModel)layerModel;
         IReadOnlyList<TileViewModel> groups = rowModel.GetGroupList();
@@ -139,26 +151,41 @@ internal static class NativeContinueWatchingTraversal
         return 0;
     }
 
-    private static Tile UniqueExact(
+    private static bool TryFindUniqueExact(
         IReadOnlyList<IReadOnlyList<TileViewModel>> data,
         string classId,
-        string id)
+        string id,
+        out TileViewModel match,
+        out int groupIndex,
+        out int itemIndex)
     {
-        if (data == null) return null;
-        Tile match = null;
+        match = null;
+        groupIndex = -1;
+        itemIndex = -1;
+        if (data == null) return false;
+
         for (int i = 0; i < data.Count; i++)
         {
             IReadOnlyList<TileViewModel> row = data[i];
             if (row == null) continue;
             for (int j = 0; j < row.Count; j++)
             {
-                Tile tile = row[j]?.Tile;
+                TileViewModel candidate = row[j];
+                Tile tile = candidate?.Tile;
                 if (!Exact(tile, classId, id)) continue;
-                if (match != null) return null;
-                match = tile;
+                if (match != null)
+                {
+                    match = null;
+                    groupIndex = -1;
+                    itemIndex = -1;
+                    return false;
+                }
+                match = candidate;
+                groupIndex = i;
+                itemIndex = j;
             }
         }
-        return match;
+        return match != null;
     }
 
     private static bool Exact(Tile tile, string classId, string id) =>

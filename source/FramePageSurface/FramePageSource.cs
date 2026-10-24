@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Reflection;
 using System.Text;
 using Tizen.Applications;
 using Tizen.NUI;
@@ -74,8 +73,8 @@ public sealed class OwnedTabMediaPage : ViewPluginPageBase
     public override void Update(Tile tile)
     {
         base.Update(tile);
-        if (MainView is MediaView media)
-            media.UpdateBackGround();
+        if (MainView is OwnedTabMediaView owned)
+            owned.InvalidateNativeContent();
     }
 
     public override void Destroy()
@@ -96,28 +95,36 @@ public sealed class OwnedTabMediaPage : ViewPluginPageBase
     }
 }
 
-public sealed class OwnedTabMediaView : TabMediaView
+public sealed class OwnedTabMediaView : PageViewBase
 {
     private readonly MultiViewModel nativeVm;
     private FrameRendererSurface surface;
+    private TabMediaView fallbackView;
+    private Layout hostLayout;
     private readonly OwnedWindowInput ownedInput = new OwnedWindowInput();
-    private View stockScrollView;
     private Tizen.NUI.Timer focusRetryTimer;
-    private bool stockScrollSuppressed;
+    private int focusRetryCount;
+    private bool nativeVmStarted;
+    private bool keepNativeVm;
+    private bool pageFocused;
+    private bool pageLoadingCompleted;
+    private bool surfaceVisible;
+    private bool nativeContentDirty = true;
+    private bool destroyed;
 
-    public OwnedTabMediaView(MultiViewModel vm) : base(vm)
+    public OwnedTabMediaView(MultiViewModel vm)
     {
-        nativeVm = vm;
-        vm.AddObserver(this);
+        nativeVm = vm ?? throw new ArgumentNullException(nameof(vm));
         vm.TabDataReset += OnTabDataReset;
+        CurrentState.WindowFocusChanged += OnWindowFocusChanged;
     }
 
     public override void CreateViews(object parent)
     {
-        base.CreateViews(parent);
+        hostLayout = parent as Layout;
         try
         {
-            surface = FrameRendererSurface.Attach(ResolveProofHost(), nativeVm);
+            surface = FrameRendererSurface.Attach(hostLayout, nativeVm);
             if (surface != null)
             {
                 surface.LiveTvRequested += LaunchLiveTv;
@@ -127,68 +134,215 @@ public sealed class OwnedTabMediaView : TabMediaView
         }
         catch
         {
+            surface?.Dispose();
             surface = null;
         }
+        if (surface == null) ActivateFallback(parent);
+    }
+
+    public override void Start()
+    {
+        if (destroyed) return;
+        if (fallbackView != null)
+        {
+            fallbackView.Start();
+            return;
+        }
+
+        if (!nativeVmStarted)
+        {
+            nativeVm.AddObserver(this);
+            nativeVm.Start();
+            nativeVmStarted = true;
+        }
+        nativeVm.CreateViewModel();
+        nativeVm.Reset();
+        nativeContentDirty = true;
+    }
+
+    public override void Stop(bool keepVM)
+    {
+        if (destroyed) return;
+        if (fallbackView != null)
+        {
+            fallbackView.Stop(keepVM);
+            return;
+        }
+
+        keepNativeVm = keepVM;
+        if (!nativeVmStarted) return;
+        nativeVm.Stop();
+        nativeVm.RemoveObserver(this);
+        nativeVmStarted = false;
     }
 
     public override void OnShow(bool withAnimation)
     {
-        base.OnShow(withAnimation);
-        if (surface != null)
+        if (destroyed) return;
+        if (fallbackView != null)
         {
-            if (!ownedInput.ActivateAndGrab()) return;
+            fallbackView.OnShow(withAnimation);
+            return;
+        }
+        if (surface == null) return;
+        if (surfaceVisible)
+        {
+            pageFocused = true;
+            FocusVisibleSurface();
+            return;
+        }
+        if (nativeContentDirty)
+        {
             surface.RefreshNativeContent(nativeVm);
-            if (surface.Show())
-            {
-                SuppressStockScroll();
-                StartFocusRetry();
-            }
-            else
-            {
-                surface.Hide();
-                ownedInput.Release();
-                RestoreStockScroll();
-            }
+            nativeContentDirty = false;
+        }
+        if (!ownedInput.ActivateAndGrab())
+        {
+            SwitchToFallback(withAnimation);
+            return;
+        }
+        if (surface.Show())
+        {
+            surfaceVisible = true;
+            pageFocused = true;
+            CompletePageLoadingOnce();
+            StartFocusRetry();
+        }
+        else
+        {
+            surfaceVisible = false;
+            pageFocused = false;
+            surface.Hide();
+            ownedInput.Release();
+            SwitchToFallback(withAnimation);
         }
     }
 
     public override void OnHide()
     {
+        if (destroyed) return;
+        if (fallbackView != null)
+        {
+            fallbackView.OnHide();
+            return;
+        }
+        surfaceVisible = false;
+        pageFocused = false;
+        nativeContentDirty = true;
         CancelFocusRetry();
         ownedInput.Release();
-        RestoreStockScroll();
         surface?.Hide();
-        base.OnHide();
     }
 
     public override void OnDestroy()
     {
+        if (destroyed) return;
+        destroyed = true;
+        surfaceVisible = false;
+        pageFocused = false;
         CancelFocusRetry();
-        ownedInput.Dispose();
         nativeVm.TabDataReset -= OnTabDataReset;
-        nativeVm.RemoveObserver(this);
-        if (surface != null)
+        CurrentState.WindowFocusChanged -= OnWindowFocusChanged;
+        if (fallbackView != null)
         {
-            surface.LiveTvRequested -= LaunchLiveTv;
-            surface.StockNavigationRequested -= ExitToStockNavigation;
-            surface.BackRequested -= ExitToStockNavigation;
+            try { fallbackView.Stop(keepVM: false); } catch { }
+            try { fallbackView.OnDestroy(); } catch { }
+            fallbackView = null;
+            ownedInput.Dispose();
+            hostLayout = null;
+            return;
         }
-        RestoreStockScroll();
-        surface?.Dispose();
-        surface = null;
-        stockScrollView = null;
-        base.OnDestroy();
+
+        if (nativeVmStarted)
+        {
+            try { nativeVm.Stop(); } catch { }
+            try { nativeVm.RemoveObserver(this); } catch { }
+            nativeVmStarted = false;
+        }
+        DetachSurface();
+        ownedInput.Dispose();
+        hostLayout = null;
+        if (!keepNativeVm)
+        {
+            try { nativeVm.RemoveViewModel(); } catch { }
+        }
+        try { nativeVm.Destroy(); } catch { }
     }
 
     public override void OnNotify(PageViewModelEventArgs args)
     {
-        base.OnNotify(args);
-        surface?.RefreshNativeContent(nativeVm);
+        if (destroyed) return;
+        if (fallbackView != null)
+        {
+            fallbackView.OnNotify(args);
+            return;
+        }
+        RefreshOrInvalidateNativeContent();
+    }
+
+    public override void OnFocusTransition(
+        FocusState oldFocus,
+        FocusState newFocus,
+        bool animate)
+    {
+        if (fallbackView != null)
+        {
+            fallbackView.OnFocusTransition(oldFocus, newFocus, animate);
+            return;
+        }
+        if (newFocus != null &&
+            newFocus.Type == FocusType.Page)
+        {
+            pageFocused = true;
+            if (surfaceVisible) FocusVisibleSurface();
+        }
+        else
+        {
+            pageFocused = false;
+            CancelFocusRetry();
+            ownedInput.Release();
+            surface?.ReleaseFocusVisuals();
+        }
+    }
+
+    public override Tile GetFocusedTile() =>
+        fallbackView?.GetFocusedTile();
+
+    public override bool SetFocus(bool defaultFocus, Tile current, bool withAnimation)
+    {
+        if (fallbackView != null)
+            return fallbackView.SetFocus(defaultFocus, current, withAnimation);
+        if (destroyed || surface == null || !surfaceVisible) return false;
+        pageFocused = true;
+        return FocusVisibleSurface();
+    }
+
+    public override void OnStateChanged(
+        string state,
+        object param1,
+        object param2 = null)
+    {
+        fallbackView?.OnStateChanged(state, param1, param2);
     }
 
     private void OnTabDataReset()
     {
-        surface?.RefreshNativeContent(nativeVm);
+        if (destroyed) return;
+        RefreshOrInvalidateNativeContent();
+    }
+
+    public void InvalidateNativeContent()
+    {
+        if (destroyed || fallbackView != null) return;
+        RefreshOrInvalidateNativeContent();
+    }
+
+    private void RefreshOrInvalidateNativeContent()
+    {
+        nativeContentDirty = true;
+        if (!surfaceVisible || surface == null) return;
+        surface.RefreshNativeContent(nativeVm);
+        nativeContentDirty = false;
     }
 
     private static void LaunchLiveTv()
@@ -210,10 +364,11 @@ public sealed class OwnedTabMediaView : TabMediaView
 
     private void ExitToStockNavigation()
     {
+        pageFocused = false;
         CancelFocusRetry();
         ownedInput.Release();
-        RestoreStockScroll();
-        surface?.Hide();
+        surface?.ReleaseFocusVisuals();
+        TransferFocusToSidebar();
     }
 
     public FrameRendererSurface InteractiveSurface => surface;
@@ -226,6 +381,7 @@ public sealed class OwnedTabMediaView : TabMediaView
     private void StartFocusRetry()
     {
         CancelFocusRetry();
+        focusRetryCount = 0;
         try
         {
             focusRetryTimer = new Tizen.NUI.Timer(250u);
@@ -241,15 +397,30 @@ public sealed class OwnedTabMediaView : TabMediaView
     private bool OnFocusRetryTimerTick(object sender, Tizen.NUI.Timer.TickEventArgs args)
     {
         FrameRendererSurface currentSurface = surface;
-        if (currentSurface != null && !currentSurface.OwnsCurrentFocus)
-            currentSurface.TakeFocus();
+        if (destroyed || !surfaceVisible || !pageFocused || currentSurface == null)
+        {
+            CancelFocusRetry();
+            return false;
+        }
+        if (currentSurface.OwnsCurrentFocus || currentSurface.TakeFocus())
+        {
+            CancelFocusRetry();
+            return false;
+        }
+        focusRetryCount++;
+        if (focusRetryCount < 3) return true;
         CancelFocusRetry();
+        ownedInput.Release();
+        currentSurface.ReleaseFocusVisuals();
+        pageFocused = false;
+        TransferFocusToSidebar();
         return false;
     }
 
     private void CancelFocusRetry()
     {
         Tizen.NUI.Timer timer = focusRetryTimer;
+        focusRetryCount = 0;
         if (timer == null) return;
         focusRetryTimer = null;
         try { timer.Stop(); } catch { }
@@ -257,66 +428,123 @@ public sealed class OwnedTabMediaView : TabMediaView
         try { ((BaseHandle)timer).Dispose(); } catch { }
     }
 
-    private void SuppressStockScroll()
+    private void ActivateFallback(object parent)
     {
-        View stock = ResolveStockScrollView();
-        if (stock == null || stockScrollSuppressed) return;
-        stock.Hide();
-        stockScrollSuppressed = true;
-    }
-
-    private void RestoreStockScroll()
-    {
-        if (stockScrollView == null || !stockScrollSuppressed) return;
-        stockScrollView.Show();
-        stockScrollSuppressed = false;
-    }
-
-    private View ResolveStockScrollView()
-    {
-        if (stockScrollView != null) return stockScrollView;
+        if (fallbackView != null) return;
+        TabMediaView candidate = null;
         try
         {
-            FieldInfo field = typeof(MediaView).GetField(
-                "scrollView", BindingFlags.Instance | BindingFlags.NonPublic);
-            stockScrollView = field?.GetValue(this) as View;
+            candidate = new TabMediaView(nativeVm);
+            candidate.CreateViews(parent);
+            fallbackView = candidate;
         }
         catch
         {
-            stockScrollView = null;
+            try { candidate?.Stop(keepVM: false); } catch { }
+            try { candidate?.OnDestroy(); } catch { }
+            fallbackView = null;
         }
-        return stockScrollView;
     }
 
-    private Layout ResolveProofHost()
+    private void SwitchToFallback(bool withAnimation)
     {
+        bool wasStarted = nativeVmStarted;
+        if (nativeVmStarted)
+        {
+            try { nativeVm.Stop(); } catch { }
+            try { nativeVm.RemoveObserver(this); } catch { }
+            nativeVmStarted = false;
+        }
+        surfaceVisible = false;
+        pageFocused = false;
+        ownedInput.Release();
+        DetachSurface();
+        ActivateFallback(hostLayout);
+        if (fallbackView == null)
+        {
+            TransferFocusToSidebar();
+            return;
+        }
+        if (wasStarted) fallbackView.Start();
+        fallbackView.OnShow(withAnimation);
+    }
+
+    private bool FocusVisibleSurface()
+    {
+        if (destroyed || !surfaceVisible || !pageFocused || surface == null)
+            return false;
+        if (!ownedInput.ActivateAndGrab())
+        {
+            pageFocused = false;
+            TransferFocusToSidebar();
+            return false;
+        }
+        if (surface.TakeFocus())
+        {
+            StartFocusRetry();
+            return true;
+        }
+        ownedInput.Release();
+        pageFocused = false;
+        surface.ReleaseFocusVisuals();
+        TransferFocusToSidebar();
+        return false;
+    }
+
+    private void TransferFocusToSidebar()
+    {
+        bool transferred = false;
         try
         {
-            object background = backgroundView;
-            if (background != null)
-            {
-                MethodInfo getBgFrame = background.GetType().GetMethod(
-                    "GetBGFrame",
-                    BindingFlags.Instance | BindingFlags.NonPublic,
-                    binder: null,
-                    types: Type.EmptyTypes,
-                    modifiers: null);
-
-                if (getBgFrame != null &&
-                    !getBgFrame.IsStatic &&
-                    getBgFrame.ReturnType == typeof(Layout) &&
-                    getBgFrame.Invoke(background, null) is Layout bgFrame)
-                {
-                    return bgFrame;
-                }
-            }
+            transferred = ViewEventHandler.GetInstance().SendViewEvent(
+                ViewEvent.FocusToSideBar, null);
         }
         catch
         {
-            // The proof must fail closed and leave the stock view intact.
         }
+        if (!transferred) surface?.RestoreExternalFocus();
+    }
 
-        return rootLayout;
+    private void CompletePageLoadingOnce()
+    {
+        if (pageLoadingCompleted) return;
+        pageLoadingCompleted = true;
+        try
+        {
+            ViewEventHandler.GetInstance().SendViewEvent(
+                ViewEvent.OnStateChanged, "DPI06Finished");
+        }
+        catch
+        {
+        }
+        try { CurrentState.PageLoadingCompletedInvoke(); } catch { }
+    }
+
+    private void OnWindowFocusChanged(bool focused)
+    {
+        if (destroyed || fallbackView != null) return;
+        if (!focused)
+        {
+            CancelFocusRetry();
+            ownedInput.Release();
+            surface?.ReleaseFocusVisuals();
+            return;
+        }
+        if (pageFocused && surfaceVisible) FocusVisibleSurface();
+    }
+
+    private void DetachSurface()
+    {
+        if (surface == null) return;
+        surface.LiveTvRequested -= LaunchLiveTv;
+        surface.StockNavigationRequested -= ExitToStockNavigation;
+        surface.BackRequested -= ExitToStockNavigation;
+        try { surface.Dispose(); }
+        catch { }
+        finally
+        {
+            surface = null;
+        }
     }
 }
 
@@ -374,6 +602,8 @@ public sealed class FrameRendererSurface : IDisposable
             float width, float height, float cornerRadius, bool cinemaStyle)
         {
             this.width = width;
+            title = null;
+            provider = null;
             Root = NewLayout(name, x, y, width, height);
             ((View)Root).ClippingMode = ClippingModeType.ClipToBoundingBox;
             ((View)Root).CornerRadius = new Vector4(
@@ -389,17 +619,21 @@ public sealed class FrameRendererSurface : IDisposable
             artwork.FittingMode = FittingModeType.ScaleToFill;
             Add(Root, artwork);
 
-            float metadataHeight = cinemaStyle ? 66f : 62f;
-            Add(Root, Plate(name + ".MetadataScrim", 0f,
-                height - metadataHeight, width, metadataHeight,
-                0.015f, 0.022f, 0.027f, cinemaStyle ? 0.88f : 0.82f, false));
-            title = CinemaLabel(String.Empty, 12f, height - metadataHeight + 3f,
-                width - 24f, 30f, cinemaStyle ? 18 : 17, Ivory);
-            provider = CinemaLabel(String.Empty, 12f,
-                height - metadataHeight + 31f, width - 24f, 24f,
-                cinemaStyle ? 14 : 13, SecondaryIvory);
-            Add(Root, title);
-            Add(Root, provider);
+            if (!cinemaStyle)
+            {
+                const float metadataHeight = 62f;
+                Add(Root, Plate(name + ".MetadataScrim", 0f,
+                    height - metadataHeight, width, metadataHeight,
+                    0.015f, 0.022f, 0.027f, 0.82f, false));
+                title = CinemaLabel(String.Empty, 12f,
+                    height - metadataHeight + 3f,
+                    width - 24f, 30f, 17, Ivory);
+                provider = CinemaLabel(String.Empty, 12f,
+                    height - metadataHeight + 31f, width - 24f, 24f,
+                    13, SecondaryIvory);
+                Add(Root, title);
+                Add(Root, provider);
+            }
 
             Add(Root, Plate(name + ".ProgressTrack", 0f, height - 4f,
                 width, 4f, 0.72f, 0.69f, 0.66f, 0.34f, false));
@@ -416,22 +650,25 @@ public sealed class FrameRendererSurface : IDisposable
             {
                 artwork.ResourceUrl = String.Empty;
                 artwork.Hide();
-                title.Text = String.Empty;
-                provider.Text = String.Empty;
+                if (title != null) title.Text = String.Empty;
+                if (provider != null) provider.Text = String.Empty;
                 progressFill.SizeWidth = 0f;
                 ((View)Root).Hide();
                 return;
             }
 
-            string displayTitle = presentation.DisplayTitle;
-            if (String.IsNullOrWhiteSpace(displayTitle))
-                displayTitle = presentation.ProgramTitle;
-            title.Text = String.IsNullOrWhiteSpace(displayTitle)
-                ? "Continue Watching"
-                : displayTitle;
-            provider.Text = String.IsNullOrWhiteSpace(presentation.AppName)
-                ? "Continue Watching"
-                : presentation.AppName;
+            if (title != null && provider != null)
+            {
+                string displayTitle = presentation.DisplayTitle;
+                if (String.IsNullOrWhiteSpace(displayTitle))
+                    displayTitle = presentation.ProgramTitle;
+                title.Text = String.IsNullOrWhiteSpace(displayTitle)
+                    ? "Continue Watching"
+                    : displayTitle;
+                provider.Text = String.IsNullOrWhiteSpace(presentation.AppName)
+                    ? "Continue Watching"
+                    : presentation.AppName;
+            }
             progressFill.SizeWidth = width * presentation.ProgressFraction;
 
             if (String.IsNullOrWhiteSpace(presentation.ArtworkPath))
@@ -507,6 +744,9 @@ public sealed class FrameRendererSurface : IDisposable
     public const string ThemeSettingPath =
         "/opt/usr/home/owner/apps_rw/com.samsung.tv.csfs/data/frame-home-theme";
     public const string ThemeControlId = "Theme";
+    private const int GalleryNativeAppCapacity = 5;
+    private const int CinemaNativeAppCapacity = 9;
+    private const int ContinueWatchingCapacity = 5;
     private static readonly Color Ivory =
         new Color(0.965f, 0.918f, 0.859f, 1f);
     private static readonly Color SecondaryIvory =
@@ -565,7 +805,7 @@ public sealed class FrameRendererSurface : IDisposable
         new NativeActionBinding();
     private readonly List<FocusItem> activeItems = new List<FocusItem>();
     private readonly ContinueWatchingPresentation[] continuePresentations =
-        new ContinueWatchingPresentation[5];
+        new ContinueWatchingPresentation[ContinueWatchingCapacity];
     private View previousFocus;
     private MultiViewModel latestVm;
     private ScaffoldTheme currentTheme;
@@ -576,25 +816,16 @@ public sealed class FrameRendererSurface : IDisposable
     private FrameRendererSurface(Layout host, MultiViewModel vm)
     {
         latestVm = vm;
-        for (int i = 0; i < 5; i++)
-        {
+        for (int i = 0; i < CinemaNativeAppCapacity; i++)
             nativeAppActionBindings.Add(new NativeActionBinding());
+        for (int i = 0; i < ContinueWatchingCapacity; i++)
             nativeContinueActionBindings.Add(new NativeActionBinding());
-        }
         root = NewLayout("Frame.PageSurface.Root", 0f, 0f, 1920f, 1080f);
-        gallery = BuildGallery();
-        cinema = BuildCinema();
-        galleryContinueRail = BuildGalleryContinueWatchingRail();
-        galleryAppsRail = BuildGalleryAppsRail();
-        cinemaContinueRail = BuildCinemaContinueWatchingRail();
-        cinemaAppsRail = BuildCinemaAppsRail();
-
-        ((Container)root).Add((View)(object)gallery);
-        ((Container)root).Add((View)(object)cinema);
-        ((Container)root).Add((View)(object)galleryContinueRail);
-        ((Container)root).Add((View)(object)galleryAppsRail);
-        ((Container)root).Add((View)(object)cinemaContinueRail);
-        ((Container)root).Add((View)(object)cinemaAppsRail);
+        ((View)root).Hide();
+        ScaffoldTheme initialTheme = ReadThemeSetting();
+        if (!EnsureThemeBuilt(initialTheme))
+            throw new InvalidOperationException("Unable to build the selected Frame theme.");
+        currentTheme = initialTheme;
         focusOverlay = FocusRing("Frame.PageSurface.FocusOverlay", 4f,
             new Color(0.965f, 0.918f, 0.859f, 1f));
         focusInnerOverlay = FocusRing("Frame.PageSurface.FocusInnerOverlay", 2f,
@@ -608,9 +839,7 @@ public sealed class FrameRendererSurface : IDisposable
         ((Container)root).Add(focusOverlay);
         ((Container)root).Add(focusInnerOverlay);
         ((Container)host).Add((View)(object)root);
-        SetTheme(ReadThemeSetting(), persist: false, semanticFocus: null);
-        RefreshNativeContent(vm);
-        ((View)root).Hide();
+        SetTheme(initialTheme, persist: false);
         ((View)root).RaiseToTop();
     }
 
@@ -622,62 +851,88 @@ public sealed class FrameRendererSurface : IDisposable
 
     public void RefreshNativeContent(MultiViewModel vm)
     {
-        if (disposed ||
-            galleryAppCards.Count != 6 || galleryAppLabels.Count != 6 ||
-            galleryContinueCards.Count != 3 || cinemaAppCards.Count != 6 ||
-            cinemaAppLabels.Count != 6 || cinemaContinueCards.Count != 5 ||
-            nativeAppActionBindings.Count != 5 ||
-            nativeContinueActionBindings.Count != 5)
+        RefreshNativeContent(vm, restoreFocus: true, updateSelectionOverlay: true);
+    }
+
+    private void RefreshNativeContent(MultiViewModel vm, bool restoreFocus,
+        bool updateSelectionOverlay)
+    {
+        if (disposed || vm == null || !CurrentThemeIsBuilt() ||
+            nativeAppActionBindings.Count != CinemaNativeAppCapacity ||
+            nativeContinueActionBindings.Count != ContinueWatchingCapacity)
             return;
         latestVm = vm;
 
-        Tile liveTv = NativeAppTraversal.ExtractExactLiveTv(vm);
+        int activeNativeAppCapacity = currentTheme == ScaffoldTheme.Cinema
+            ? CinemaNativeAppCapacity
+            : GalleryNativeAppCapacity;
+        NativeLauncherSnapshot launcher = NativeAppTraversal.ExtractLauncher(
+            vm, activeNativeAppCapacity);
+        Tile liveTv = launcher.LiveTv;
         NativeLiveTvSelectionBound = liveTv != null && liveTvActionBinding.Bind(
             liveTv, NativeLeafKind.LiveTvLauncher);
         if (!NativeLiveTvSelectionBound) liveTvActionBinding.Unbind();
-        NativeAppTraversal.TryReadLiveTvPresentation(
-            liveTv, out NativeAppPresentation livePresentation);
+        NativeAppTraversal.TryReadLiveTvTitle(liveTv, out string nativeLiveTitle);
         // Live TV uses the project-owned ImageGen artwork. Samsung's native
         // presentation points at a tiny device glyph that does not suit either
         // source-owned card size.
-        galleryAppCards[0].Update(
+        ActiveAppCards[0].Update(
             presentation: null, available: true,
             fallbackArtworkPath: LiveTvArtworkPath);
-        cinemaAppCards[0].Update(
-            presentation: null, available: true,
-            fallbackArtworkPath: LiveTvArtworkPath);
-        string liveTitle = String.IsNullOrWhiteSpace(livePresentation?.Title)
+        string liveTitle = String.IsNullOrWhiteSpace(nativeLiveTitle)
             ? "Live TV"
-            : livePresentation.Title;
-        UpdateAppLabel(galleryAppLabels, 0, liveTitle);
-        UpdateAppLabel(cinemaAppLabels, 0, liveTitle);
+            : nativeLiveTitle;
+        UpdateAppLabel(ActiveAppLabels, 0, liveTitle);
 
-        IReadOnlyList<Tile> appLeaves = NativeAppTraversal.ExtractOrdered(vm);
-        for (int i = 0; i < nativeAppActionBindings.Count; i++)
+        IReadOnlyList<Tile> appLeaves = launcher.Apps;
+        int nextLogicalSlot = 1;
+        for (int i = 0;
+            i < appLeaves.Count && nextLogicalSlot < ActiveAppCards.Count;
+            i++)
         {
-            NativeActionBinding binding = nativeAppActionBindings[i];
-            Tile candidate = i < appLeaves.Count ? appLeaves[i] : null;
-            bool bound = candidate != null && binding.Bind(
-                candidate, NativeLeafKind.WebAppLauncher);
-            if (!bound) binding.Unbind();
+            Tile candidate = appLeaves[i];
             NativeAppPresentation presentation = null;
             bool hasPresentation = candidate != null &&
                 NativeAppTraversal.TryReadPresentation(
                     candidate, out presentation);
-            bool available = bound && hasPresentation;
-            int logicalSlot = i + 1;
-            galleryAppCards[logicalSlot].Update(presentation, available);
-            cinemaAppCards[logicalSlot].Update(presentation, available);
-            SetItemAvailability(galleryAppItems, logicalSlot, available);
-            SetItemAvailability(cinemaAppItems, logicalSlot, available);
-            string title = available ? presentation.Title : String.Empty;
-            UpdateAppLabel(galleryAppLabels, logicalSlot, title);
-            UpdateAppLabel(cinemaAppLabels, logicalSlot, title);
+            if (!hasPresentation) continue;
+
+            int bindingIndex = nextLogicalSlot - 1;
+            NativeActionBinding binding = nativeAppActionBindings[bindingIndex];
+            bool bound = binding.Bind(
+                candidate, NativeLeafKind.WebAppLauncher);
+            if (!bound)
+            {
+                binding.Unbind();
+                continue;
+            }
+
+            ActiveAppCards[nextLogicalSlot].Update(presentation, available: true);
+            SetItemAvailability(ActiveAppItems, nextLogicalSlot, available: true);
+            UpdateAppLabel(
+                ActiveAppLabels, nextLogicalSlot, presentation.Title);
+            nextLogicalSlot++;
+        }
+
+        for (int logicalSlot = nextLogicalSlot;
+            logicalSlot < ActiveAppCards.Count;
+            logicalSlot++)
+        {
+            ActiveAppCards[logicalSlot].Update(null, available: false);
+            SetItemAvailability(ActiveAppItems, logicalSlot, available: false);
+            UpdateAppLabel(ActiveAppLabels, logicalSlot, String.Empty);
+        }
+        for (int bindingIndex = nextLogicalSlot - 1;
+            bindingIndex < nativeAppActionBindings.Count;
+            bindingIndex++)
+        {
+            nativeAppActionBindings[bindingIndex].Unbind();
         }
 
         IReadOnlyList<Tile> continueLeaves =
             NativeContinueWatchingTraversal.ExtractOrdered(vm);
-        for (int i = 0; i < nativeContinueActionBindings.Count; i++)
+        int activeContinueCount = ActiveContinueItems.Count;
+        for (int i = 0; i < activeContinueCount; i++)
         {
             NativeActionBinding binding = nativeContinueActionBindings[i];
             Tile candidate = i < continueLeaves.Count ? continueLeaves[i] : null;
@@ -691,73 +946,206 @@ public sealed class FrameRendererSurface : IDisposable
                     candidate, out continuePresentations[i]);
             bool available = bound && hasPresentation;
 
-            SetItemAvailability(cinemaContinueItems, i, available);
-            cinemaContinueCards[i].Update(continuePresentations[i], available);
-            if (i < galleryContinueItems.Count)
-            {
-                SetItemAvailability(galleryContinueItems, i, available);
-                galleryContinueCards[i].Update(
-                    continuePresentations[i], available);
-            }
+            SetItemAvailability(ActiveContinueItems, i, available);
+            ActiveContinueCards[i].Update(
+                continuePresentations[i], available);
+        }
+        for (int i = activeContinueCount;
+            i < nativeContinueActionBindings.Count;
+            i++)
+        {
+            nativeContinueActionBindings[i].Unbind();
+            continuePresentations[i] = null;
         }
 
         RebuildActiveItems();
         int nextHero = FirstAvailableContinueOrdinal();
-        if (heroSourceOrdinal >= 0 && heroSourceOrdinal < cinemaContinueItems.Count &&
+        if (currentTheme == ScaffoldTheme.Cinema &&
+            heroSourceOrdinal >= 0 && heroSourceOrdinal < cinemaContinueItems.Count &&
             cinemaContinueItems[heroSourceOrdinal].Available)
             nextHero = heroSourceOrdinal;
-        ApplyCinemaHero(nextHero);
-        if (shown && !OwnsCurrentFocus) TakeFocus();
+        if (currentTheme == ScaffoldTheme.Cinema)
+            ApplyCinemaHero(nextHero, updateSelectionOverlay);
+        if (restoreFocus && shown && !ReassertCurrentFocusOverlay()) TakeFocus();
     }
 
     public void ApplyTheme(ScaffoldTheme theme)
     {
+        if (disposed || root == null) return;
         string semanticFocus = shown ? GetFocusedOwnedItemId() : null;
-        SetTheme(theme, persist: theme != currentTheme, semanticFocus);
-        if (!disposed && latestVm != null) RefreshNativeContent(latestVm);
-    }
+        bool persist = theme != currentTheme;
+        if (!PrepareTheme(theme)) return;
 
-    private void SetTheme(ScaffoldTheme theme, bool persist, string semanticFocus)
-    {
-        if (disposed || gallery == null || cinema == null ||
-            galleryAppsRail == null || galleryContinueRail == null ||
-            cinemaAppsRail == null || cinemaContinueRail == null)
-            return;
-        currentTheme = theme;
-        if (theme == ScaffoldTheme.Cinema)
-        {
-            ((View)gallery).Hide();
-            ((View)galleryAppsRail).Hide();
-            ((View)galleryContinueRail).Hide();
-            ((View)cinema).Show();
-            ((View)cinemaAppsRail).Show();
-            ((View)cinemaContinueRail).Show();
-        }
-        else
-        {
-            ((View)cinema).Hide();
-            ((View)cinemaAppsRail).Hide();
-            ((View)cinemaContinueRail).Hide();
-            ((View)gallery).Show();
-            ((View)galleryAppsRail).Show();
-            ((View)galleryContinueRail).Show();
-            selectionOverlay?.Hide();
-        }
-        RebuildActiveItems();
-        if (persist) WriteThemeSettingAtomic(theme);
-        UpdateFocusColors();
+        SetTheme(theme, persist);
+        if (shown && currentTheme == ScaffoldTheme.Cinema)
+            ApplyCinemaHero(heroSourceOrdinal);
         if (shown)
         {
             bool restored = !String.IsNullOrEmpty(semanticFocus) &&
                 FocusItemById(semanticFocus);
             if (!restored) TakeFocus();
         }
+    }
+
+    private bool PrepareTheme(ScaffoldTheme theme)
+    {
+        if (latestVm == null || !EnsureThemeBuilt(theme)) return false;
+
+        ScaffoldTheme previousTheme = currentTheme;
+        try
+        {
+            currentTheme = theme;
+            RefreshNativeContent(latestVm, restoreFocus: false,
+                updateSelectionOverlay: false);
+        }
+        finally
+        {
+            currentTheme = previousTheme;
+            if (!disposed && CurrentThemeIsBuilt()) RebuildActiveItems();
+        }
+        return true;
+    }
+
+    private void SetTheme(ScaffoldTheme theme, bool persist)
+    {
+        if (disposed || root == null || !EnsureThemeBuilt(theme)) return;
+
+        currentTheme = theme;
+        bool cinemaSelected = theme == ScaffoldTheme.Cinema;
+        if (cinemaSelected)
+        {
+            SetThemeViewsVisible(gallery, galleryAppsRail, galleryContinueRail,
+                false);
+            SetThemeViewsVisible(cinema, cinemaAppsRail, cinemaContinueRail,
+                true);
+        }
+        else
+        {
+            SetThemeViewsVisible(cinema, cinemaAppsRail, cinemaContinueRail,
+                false);
+            SetThemeViewsVisible(gallery, galleryAppsRail, galleryContinueRail,
+                true);
+        }
+        if (!cinemaSelected) selectionOverlay?.Hide();
+        RebuildActiveItems();
+        if (persist) WriteThemeSettingPreservingMetadata(theme);
+        UpdateFocusColors();
         ((View)root).RaiseToTop();
+        RaiseOverlaysToTop();
+    }
+
+    private bool CurrentThemeIsBuilt()
+    {
+        return ThemeIsBuilt(currentTheme);
+    }
+
+    private bool ThemeIsBuilt(ScaffoldTheme theme)
+    {
+        if (theme == ScaffoldTheme.Cinema)
+            return cinema != null && cinemaAppsRail != null &&
+                cinemaContinueRail != null && cinemaItems.Count == 1 &&
+                cinemaAppItems.Count == CinemaNativeAppCapacity + 1 &&
+                cinemaAppCards.Count == CinemaNativeAppCapacity + 1 &&
+                cinemaAppLabels.Count == CinemaNativeAppCapacity + 1 &&
+                cinemaContinueItems.Count == ContinueWatchingCapacity &&
+                cinemaContinueCards.Count == ContinueWatchingCapacity;
+        return gallery != null && galleryAppsRail != null &&
+            galleryContinueRail != null && galleryItems.Count == 1 &&
+            galleryAppItems.Count == GalleryNativeAppCapacity + 1 &&
+            galleryAppCards.Count == GalleryNativeAppCapacity + 1 &&
+            galleryAppLabels.Count == GalleryNativeAppCapacity + 1 &&
+            galleryContinueItems.Count == 3 &&
+            galleryContinueCards.Count == 3;
+    }
+
+    private bool EnsureThemeBuilt(ScaffoldTheme theme)
+    {
+        if (disposed || root == null) return false;
+        if (ThemeIsBuilt(theme)) return true;
+        if (ThemeBuildStarted(theme)) return false;
+
+        Layout scaffold;
+        Layout continueRail;
+        Layout appsRail;
+        if (theme == ScaffoldTheme.Cinema)
+        {
+            if (cinema != null || cinemaContinueRail != null || cinemaAppsRail != null)
+                return false;
+            scaffold = BuildCinema();
+            continueRail = BuildCinemaContinueWatchingRail();
+            appsRail = BuildCinemaAppsRail();
+            cinema = scaffold;
+            cinemaContinueRail = continueRail;
+            cinemaAppsRail = appsRail;
+        }
+        else
+        {
+            if (gallery != null || galleryContinueRail != null || galleryAppsRail != null)
+                return false;
+            scaffold = BuildGallery();
+            continueRail = BuildGalleryContinueWatchingRail();
+            appsRail = BuildGalleryAppsRail();
+            gallery = scaffold;
+            galleryContinueRail = continueRail;
+            galleryAppsRail = appsRail;
+        }
+
+        ((View)scaffold).Hide();
+        ((View)continueRail).Hide();
+        ((View)appsRail).Hide();
+        ((Container)root).Add((View)(object)scaffold);
+        ((Container)root).Add((View)(object)continueRail);
+        ((Container)root).Add((View)(object)appsRail);
+        RaiseOverlaysToTop();
+        return ThemeIsBuilt(theme);
+    }
+
+    private bool ThemeBuildStarted(ScaffoldTheme theme)
+    {
+        if (theme == ScaffoldTheme.Cinema)
+            return cinema != null || cinemaAppsRail != null ||
+                cinemaContinueRail != null || cinemaItems.Count != 0 ||
+                cinemaAppItems.Count != 0 || cinemaAppCards.Count != 0 ||
+                cinemaAppLabels.Count != 0 || cinemaContinueItems.Count != 0 ||
+                cinemaContinueCards.Count != 0 ||
+                cinemaHeroFallbackImage != null || cinemaHeroImage != null;
+        return gallery != null || galleryAppsRail != null ||
+            galleryContinueRail != null || galleryItems.Count != 0 ||
+            galleryAppItems.Count != 0 || galleryAppCards.Count != 0 ||
+            galleryAppLabels.Count != 0 || galleryContinueItems.Count != 0 ||
+            galleryContinueCards.Count != 0;
+    }
+
+    private static void SetThemeViewsVisible(Layout scaffold, Layout appsRail,
+        Layout continueRail, bool visible)
+    {
+        if (scaffold != null)
+        {
+            if (visible) ((View)scaffold).Show();
+            else ((View)scaffold).Hide();
+        }
+        if (appsRail != null)
+        {
+            if (visible) ((View)appsRail).Show();
+            else ((View)appsRail).Hide();
+        }
+        if (continueRail != null)
+        {
+            if (visible) ((View)continueRail).Show();
+            else ((View)continueRail).Hide();
+        }
+    }
+
+    private void RaiseOverlaysToTop()
+    {
+        selectionOverlay?.RaiseToTop();
+        focusOverlay?.RaiseToTop();
+        focusInnerOverlay?.RaiseToTop();
     }
 
     public bool Show()
     {
-        if (disposed || root == null)
+        if (disposed || root == null || !CurrentThemeIsBuilt())
         {
             LastSetFocusResult = false;
             FocusDebugState = "show-unavailable";
@@ -779,6 +1167,19 @@ public sealed class FrameRendererSurface : IDisposable
                 return true;
         }
         return FocusItemById("Live TV");
+    }
+
+    public void ReleaseFocusVisuals()
+    {
+        if (disposed || root == null) return;
+        focusOverlay?.Hide();
+        focusInnerOverlay?.Hide();
+    }
+
+    public void RestoreExternalFocus()
+    {
+        if (disposed) return;
+        RestorePreviousFocus();
     }
 
     public void Hide()
@@ -895,9 +1296,10 @@ public sealed class FrameRendererSurface : IDisposable
         Add(layout, Plate("Cinema.Canvas", 112f, 0f, 1808f, 1080f,
             0.031f, 0.043f, 0.051f, 1f, false));
 
-        cinemaHeroFallbackImage = ExternalImage("Cinema.HeroFallback",
-            GalleryArtworkPath, 112f, 0f, 1808f, 842f, false);
+        cinemaHeroFallbackImage = DynamicImage("Cinema.HeroFallback",
+            112f, 0f, 1808f, 842f);
         cinemaHeroFallbackImage.FittingMode = FittingModeType.ShrinkToFit;
+        cinemaHeroFallbackImage.Hide();
         Add(layout, cinemaHeroFallbackImage);
 
         cinemaHeroImage = DynamicImage("Cinema.HeroArtwork",
@@ -960,7 +1362,7 @@ public sealed class FrameRendererSurface : IDisposable
         RegisterFocusItem(galleryAppItems, (View)(object)liveTv.Root, "Live TV",
             168f, 780f, 112f, 112f, true, false, true, 0);
 
-        for (int i = 0; i < 5; i++)
+        for (int i = 0; i < GalleryNativeAppCapacity; i++)
         {
             int logicalSlot = i + 1;
             float x = 168f + logicalSlot * 132f;
@@ -973,7 +1375,7 @@ public sealed class FrameRendererSurface : IDisposable
                 true, false, false, logicalSlot);
         }
 
-        for (int i = 0; i < 6; i++)
+        for (int i = 0; i < GalleryNativeAppCapacity + 1; i++)
         {
             float x = 168f + i * 132f;
             TextBox label = Label(i == 0 ? "Live TV" : String.Empty,
@@ -1022,7 +1424,7 @@ public sealed class FrameRendererSurface : IDisposable
         RegisterFocusItem(cinemaAppItems, (View)(object)liveTv.Root, "Live TV",
             176f, 904f, 96f, 96f, true, false, true, 0);
 
-        for (int i = 0; i < 5; i++)
+        for (int i = 0; i < CinemaNativeAppCapacity; i++)
         {
             int logicalSlot = i + 1;
             float x = 176f + logicalSlot * 134f;
@@ -1035,7 +1437,7 @@ public sealed class FrameRendererSurface : IDisposable
                 true, false, false, logicalSlot);
         }
 
-        for (int i = 0; i < 6; i++)
+        for (int i = 0; i < CinemaNativeAppCapacity + 1; i++)
         {
             float x = 168f + i * 134f;
             TextBox label = CinemaLabel(i == 0 ? "Live TV" : String.Empty,
@@ -1052,7 +1454,7 @@ public sealed class FrameRendererSurface : IDisposable
     {
         Layout rail = NewLayout("Frame.PageSurface.CinemaContinueWatchingRail",
             0f, 0f, 1920f, 1080f);
-        for (int i = 0; i < 5; i++)
+        for (int i = 0; i < ContinueWatchingCapacity; i++)
         {
             float x = 168f + i * 328f;
             var card = new ContinueWatchingCard(
@@ -1263,10 +1665,21 @@ public sealed class FrameRendererSurface : IDisposable
     private List<FocusItem> ActiveAppItems =>
         currentTheme == ScaffoldTheme.Cinema ? cinemaAppItems : galleryAppItems;
 
+    private List<AppCard> ActiveAppCards =>
+        currentTheme == ScaffoldTheme.Cinema ? cinemaAppCards : galleryAppCards;
+
+    private List<TextBox> ActiveAppLabels =>
+        currentTheme == ScaffoldTheme.Cinema ? cinemaAppLabels : galleryAppLabels;
+
     private List<FocusItem> ActiveContinueItems =>
         currentTheme == ScaffoldTheme.Cinema
             ? cinemaContinueItems
             : galleryContinueItems;
+
+    private List<ContinueWatchingCard> ActiveContinueCards =>
+        currentTheme == ScaffoldTheme.Cinema
+            ? cinemaContinueCards
+            : galleryContinueCards;
 
     private bool FocusItemAt(int index)
     {
@@ -1315,6 +1728,23 @@ public sealed class FrameRendererSurface : IDisposable
         catch
         {
             return null;
+        }
+    }
+
+    private bool ReassertCurrentFocusOverlay()
+    {
+        try
+        {
+            View focused = FocusManager.Instance.GetCurrentFocusView();
+            FocusItem item = activeItems.Find(candidate =>
+                SameView(candidate.View, focused));
+            if (item == null) return false;
+            ShowFocusOverlay(item);
+            return true;
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -1393,7 +1823,9 @@ public sealed class FrameRendererSurface : IDisposable
         switch (args.Key.KeyPressedName)
         {
             case "Left":
-                if (!FocusLinked(activeItems[index], "Left"))
+                if (!FocusLinked(activeItems[index], "Left") &&
+                    (currentTheme != ScaffoldTheme.Cinema ||
+                     activeItems[index].IsLiveTv))
                     StockNavigationRequested?.Invoke();
                 return true;
             case "Right":
@@ -1506,6 +1938,11 @@ public sealed class FrameRendererSurface : IDisposable
             {
                 foreach (FocusItem item in watching)
                     item.View.UpFocusableView = theme.View;
+                if (watching.Count == 0)
+                {
+                    foreach (FocusItem item in apps)
+                        item.View.UpFocusableView = theme.View;
+                }
             }
         }
 
@@ -1608,9 +2045,10 @@ public sealed class FrameRendererSurface : IDisposable
         }
     }
 
-    private void ApplyCinemaHero(int ordinal)
+    private void ApplyCinemaHero(int ordinal, bool updateSelectionOverlay = true)
     {
-        if (cinemaHeroImage == null || cinemaHeroTitle == null ||
+        if (cinemaHeroFallbackImage == null || cinemaHeroImage == null ||
+            cinemaHeroTitle == null ||
             cinemaHeroSubtitle == null || cinemaHeroEyebrow == null ||
             cinemaHeroResume == null || cinemaHeroProgressFill == null)
             return;
@@ -1631,9 +2069,9 @@ public sealed class FrameRendererSurface : IDisposable
                 ? "Resume selected title"
                 : "Select a title to resume";
             cinemaHeroProgressFill.SizeWidth = 0f;
-            cinemaHeroImage.ResourceUrl = String.Empty;
-            cinemaHeroImage.Hide();
-            ShowSelectionOverlay(hasSource ? cinemaContinueItems[ordinal] : null);
+            UpdateCinemaHeroArtwork(null);
+            if (updateSelectionOverlay)
+                ShowSelectionOverlay(hasSource ? cinemaContinueItems[ordinal] : null);
             return;
         }
 
@@ -1658,17 +2096,29 @@ public sealed class FrameRendererSurface : IDisposable
             ? "Resume · " + FormatRemaining(presentation.RemainingSeconds) + " left"
             : "Resume";
 
-        if (String.IsNullOrWhiteSpace(presentation.ArtworkPath))
+        UpdateCinemaHeroArtwork(presentation.ArtworkPath);
+        if (updateSelectionOverlay)
+            ShowSelectionOverlay(cinemaContinueItems[ordinal]);
+    }
+
+    private void UpdateCinemaHeroArtwork(string nativeArtworkPath)
+    {
+        if (cinemaHeroFallbackImage == null || cinemaHeroImage == null) return;
+
+        if (String.IsNullOrWhiteSpace(nativeArtworkPath))
         {
+            cinemaHeroFallbackImage.ResourceUrl = GalleryArtworkPath;
+            cinemaHeroFallbackImage.Show();
             cinemaHeroImage.ResourceUrl = String.Empty;
             cinemaHeroImage.Hide();
         }
         else
         {
-            cinemaHeroImage.ResourceUrl = presentation.ArtworkPath;
+            cinemaHeroImage.ResourceUrl = nativeArtworkPath;
             cinemaHeroImage.Show();
+            cinemaHeroFallbackImage.ResourceUrl = String.Empty;
+            cinemaHeroFallbackImage.Hide();
         }
-        ShowSelectionOverlay(cinemaContinueItems[ordinal]);
     }
 
     private static string FormatRemaining(int seconds)
@@ -1726,31 +2176,31 @@ public sealed class FrameRendererSurface : IDisposable
         return DefaultTheme;
     }
 
-    private static bool WriteThemeSettingAtomic(ScaffoldTheme theme)
+    private static bool WriteThemeSettingPreservingMetadata(ScaffoldTheme theme)
     {
-        string tempPath = ThemeSettingPath + ".tmp." + Guid.NewGuid().ToString("N");
         try
         {
+            FileInfo setting = new FileInfo(ThemeSettingPath);
+            if (!setting.Exists || setting.Length <= 0 || setting.Length > 128)
+                return false;
+
             byte[] bytes = Encoding.UTF8.GetBytes(
                 theme == ScaffoldTheme.Cinema ? "cinema\n" : "gallery\n");
             using (FileStream stream = new FileStream(
-                tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                ThemeSettingPath, FileMode.Open, FileAccess.Write, FileShare.None))
             {
+                // The installer deliberately publishes this file with a fixed
+                // owner, group, mode, and Smack label. Replacing its inode would
+                // discard that metadata and make the managed state recoverable.
+                // Truncating the existing regular file keeps the attested inode.
+                stream.SetLength(0);
                 stream.Write(bytes, 0, bytes.Length);
                 stream.Flush(flushToDisk: true);
             }
-            File.Move(tempPath, ThemeSettingPath, overwrite: true);
             return true;
         }
         catch
         {
-            try
-            {
-                if (File.Exists(tempPath)) File.Delete(tempPath);
-            }
-            catch
-            {
-            }
             return false;
         }
     }
