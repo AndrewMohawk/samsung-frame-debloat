@@ -272,7 +272,7 @@ class CliTests(unittest.TestCase):
         with contextlib.redirect_stdout(help_output), self.assertRaises(SystemExit) as exited:
             cli.main(["theme", "--help"])
         self.assertEqual(exited.exception.code, 0)
-        self.assertIn("Gallery and Cinema layouts", help_output.getvalue())
+        self.assertIn("Gallery, Cinema, and Launcher layouts", help_output.getvalue())
         self.assertNotIn("icon theme", help_output.getvalue())
         output = io.StringIO()
         with mock.patch.object(cli, "execute_home_theme") as apply, contextlib.redirect_stdout(output):

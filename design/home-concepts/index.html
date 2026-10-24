@@ -1,0 +1,682 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Frame Home Concepts</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: "SamsungOne", "Helvetica Neue", Arial, sans-serif;
+      font-synthesis: none;
+    }
+
+    * { box-sizing: border-box; }
+    html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+    body { background: #050a0c; }
+
+    .screen {
+      position: relative;
+      width: 1920px;
+      height: 1080px;
+      overflow: hidden;
+      background: #071318;
+      color: #eef3f0;
+    }
+
+    .sidebar {
+      position: absolute;
+      z-index: 30;
+      inset: 0 auto 0 0;
+      width: 112px;
+      background: rgba(7, 19, 24, .97);
+      border-right: 1px solid rgba(104, 154, 164, .28);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 116px 0 52px;
+      gap: 24px;
+    }
+
+    .sidebar .spacer { flex: 1; }
+    .nav-item {
+      position: relative;
+      width: 56px;
+      height: 56px;
+      display: grid;
+      place-items: center;
+      color: #b7c2c0;
+      border-radius: 18px;
+    }
+    .nav-item svg { width: 31px; height: 31px; fill: none; stroke: currentColor; stroke-width: 2.1; stroke-linecap: round; stroke-linejoin: round; }
+    .nav-item.profile { border-radius: 50%; background: #dce4e4; color: #6f8185; }
+    .nav-item.active { background: #153640; color: #5fdee8; }
+    .nav-item.active::after {
+      content: "";
+      position: absolute;
+      left: -29px;
+      width: 5px;
+      height: 34px;
+      border-radius: 0 4px 4px 0;
+      background: #5fdee8;
+    }
+
+    .top-meta {
+      position: absolute;
+      z-index: 20;
+      top: 48px;
+      right: 72px;
+      display: flex;
+      align-items: center;
+      gap: 22px;
+      color: rgba(238, 243, 240, .82);
+      font-size: 23px;
+      font-weight: 560;
+      letter-spacing: .01em;
+      text-shadow: 0 2px 12px rgba(0,0,0,.55);
+    }
+    .weather { display: flex; gap: 9px; align-items: center; }
+    .weather-dot { width: 11px; height: 11px; border-radius: 50%; background: #df9e6d; box-shadow: 0 0 18px rgba(223,158,109,.55); }
+
+    .gallery {
+      position: absolute;
+      inset: 0;
+      background: #071318 url("assets/gallery-art.png") center / cover no-repeat;
+    }
+    .gallery::after {
+      content: "";
+      position: absolute;
+      inset: 48% 0 0 112px;
+      background: linear-gradient(to bottom, rgba(7,19,24,0), rgba(7,19,24,.83) 39%, #071318 94%);
+    }
+    .gallery-caption {
+      position: absolute;
+      z-index: 2;
+      left: 168px;
+      top: 60px;
+      font-size: 22px;
+      line-height: 1.3;
+      font-weight: 520;
+      color: rgba(238,243,240,.78);
+      text-shadow: 0 2px 12px rgba(0,0,0,.5);
+    }
+    .gallery-caption strong { display: block; color: #eef3f0; font-size: 30px; font-weight: 610; margin-bottom: 3px; }
+
+    .gallery-shelf {
+      position: absolute;
+      z-index: 4;
+      left: 168px;
+      right: 72px;
+      top: 722px;
+      bottom: 42px;
+      display: grid;
+      grid-template-columns: 774px 1px 1fr;
+      column-gap: 28px;
+    }
+    .section-title {
+      margin: 0 0 22px;
+      color: #eef3f0;
+      font-size: 30px;
+      line-height: 36px;
+      font-weight: 630;
+      letter-spacing: -.015em;
+      text-shadow: 0 2px 12px rgba(0,0,0,.5);
+    }
+    .gallery-divider { margin-top: 56px; height: 190px; background: rgba(92,132,140,.5); }
+    .app-row { display: flex; gap: 20px; }
+    .app-tile { width: 112px; text-align: center; color: #eef3f0; }
+    .app-icon {
+      position: relative;
+      width: 112px;
+      height: 112px;
+      border-radius: 26px;
+      display: grid;
+      place-items: center;
+      background: #0c2229;
+      box-shadow: 0 10px 28px rgba(0,0,0,.27);
+      overflow: hidden;
+    }
+    .app-tile.focus .app-icon::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border: 5px solid #5fdee8;
+      border-radius: 26px;
+      box-shadow: inset 0 0 0 2px #071318;
+      pointer-events: none;
+    }
+    .app-label { margin-top: 13px; font-size: 23px; line-height: 29px; font-weight: 580; white-space: nowrap; }
+    .brand { font-weight: 760; line-height: .83; letter-spacing: -.06em; }
+    .brand.hbo { font-size: 29px; color: #f2edf9; }
+    .brand.prime { font-size: 22px; color: #f4f8ff; letter-spacing: -.04em; line-height: .88; }
+    .brand.netflix { font-size: 23px; color: #e82b31; letter-spacing: -.03em; }
+    .brand.disney { font-size: 22px; color: #eaf2ff; font-family: Georgia, serif; font-style: italic; letter-spacing: -.05em; }
+    .brand.hulu { font-size: 34px; color: #39e696; letter-spacing: -.05em; }
+    .brand.apple { font-size: 29px; color: #f5f3ee; letter-spacing: -.04em; }
+    .bg-hbo { background: linear-gradient(145deg, #5b2784, #151225 75%); }
+    .bg-prime { background: linear-gradient(145deg, #1477dc, #0a294f 78%); }
+    .bg-netflix { background: #eceae2; }
+    .bg-disney { background: linear-gradient(145deg, #152f68, #061225 78%); }
+    .bg-hulu { background: linear-gradient(145deg, #123d30, #061b16 78%); }
+    .bg-apple { background: linear-gradient(145deg, #3a3a3a, #080909 78%); }
+    .live-icon { background: linear-gradient(145deg, #34424a, #10191d 80%); }
+    .live-icon img { width: 92px; height: 82px; object-fit: contain; transform: scale(1.44); }
+
+    .continue-row { display: flex; gap: 24px; }
+    .continue-item { width: 260px; }
+    .continue-image {
+      position: relative;
+      width: 260px;
+      height: 146px;
+      border-radius: 16px;
+      overflow: hidden;
+      background-size: cover;
+      background-position: center;
+      box-shadow: 0 12px 28px rgba(0,0,0,.34);
+    }
+    .continue-item.focus .continue-image::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border: 5px solid #5fdee8;
+      border-radius: 16px;
+      box-shadow: inset 0 0 0 2px #071318;
+    }
+    .progress { position: absolute; left: 12px; right: 12px; bottom: 11px; height: 6px; border-radius: 99px; background: rgba(7,19,24,.66); overflow: hidden; }
+    .progress span { display: block; height: 100%; border-radius: inherit; background: #71d7de; }
+    .continue-title { margin-top: 12px; font-size: 25px; line-height: 31px; font-weight: 590; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+    .cinema {
+      position: absolute;
+      inset: 0;
+      color: #f6eadb;
+      background: #080b0d;
+    }
+    .cinema-hero {
+      position: absolute;
+      inset: 0 0 238px 112px;
+      background: #080b0d url("assets/cinema-hero.png") 55% center / cover no-repeat;
+    }
+    .cinema-hero::before {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background:
+        linear-gradient(90deg, rgba(8,11,13,.98) 0%, rgba(8,11,13,.86) 27%, rgba(8,11,13,.28) 58%, rgba(8,11,13,.06) 78%),
+        linear-gradient(0deg, #10171a 0%, rgba(8,11,13,.84) 9%, rgba(8,11,13,0) 43%);
+    }
+    .cinema-copy {
+      position: absolute;
+      z-index: 3;
+      left: 168px;
+      top: 74px;
+      width: 620px;
+      text-shadow: 0 2px 18px rgba(0,0,0,.55);
+    }
+    .eyebrow { color: #c78b56; font-size: 18px; line-height: 24px; font-weight: 740; letter-spacing: .12em; }
+    .cinema-title { margin: 13px 0 12px; font-size: 66px; line-height: 68px; font-weight: 610; letter-spacing: -.035em; }
+    .cinema-subtitle { color: #d8cfc3; font-size: 25px; line-height: 31px; font-weight: 520; }
+    .cinema-copy .track { width: 420px; height: 8px; margin: 23px 0 14px; border-radius: 99px; background: rgba(184,176,167,.28); overflow: hidden; }
+    .cinema-copy .track span { display: block; width: 62%; height: 100%; background: #c78b56; }
+    .resume-hint { color: #f6eadb; font-size: 21px; line-height: 28px; font-weight: 580; }
+    .resume-hint b { color: #c78b56; margin-right: 9px; }
+
+    .filmstrip {
+      position: absolute;
+      z-index: 4;
+      left: 168px;
+      top: 590px;
+      display: flex;
+      gap: 24px;
+    }
+    .film-card {
+      position: relative;
+      width: 304px;
+      height: 171px;
+      border-radius: 14px;
+      background-size: cover;
+      background-position: center;
+      box-shadow: 0 14px 34px rgba(0,0,0,.42);
+      overflow: hidden;
+    }
+    .film-card.art-2 { background-position: 63% center; filter: saturate(.83) brightness(.82); }
+    .film-card.art-3 { background-position: center; filter: saturate(.76) brightness(.76); }
+    .film-card.generated { background-image: url("assets/cinema-hero.png"); background-position: 72% center; }
+    .film-card.focus::after { content: ""; position: absolute; inset: 0; border: 4px solid #f6eadb; border-radius: 14px; box-shadow: inset 0 0 0 2px #080b0d; }
+    .film-card.selected { outline: 2px solid #c78b56; outline-offset: 3px; }
+    .film-card .progress { background: rgba(8,11,13,.72); left: 16px; right: 16px; bottom: 13px; }
+    .film-card .progress span { background: #c78b56; }
+
+    .cinema-shelf {
+      position: absolute;
+      z-index: 5;
+      left: 112px;
+      right: 0;
+      bottom: 0;
+      height: 238px;
+      background: #10171a;
+      border-top: 1px solid #273136;
+      padding: 19px 56px 0;
+    }
+    .cinema-shelf h2 { margin: 0 0 12px; color: #f6eadb; font-size: 24px; line-height: 30px; font-weight: 620; }
+    .cinema-apps { display: flex; gap: 22px; }
+    .cinema-app { width: 112px; text-align: center; color: #f6eadb; }
+    .cinema-app .app-icon { width: 96px; height: 96px; margin: auto; border-radius: 22px; box-shadow: 0 8px 20px rgba(0,0,0,.3); }
+    .cinema-app .app-label { margin-top: 8px; font-size: 18px; line-height: 22px; color: #d8cfc3; }
+    .cinema-app.focus .app-icon::after { content: ""; position: absolute; inset: -1px; border: 4px solid #f6eadb; border-radius: 23px; box-shadow: inset 0 0 0 2px #080b0d; }
+    .cinema .top-meta { color: rgba(246,234,219,.82); }
+    .cinema .sidebar { background: rgba(8,14,17,.98); }
+    .cinema .nav-item.active { color: #00c7d9; background: #102c33; }
+    .cinema .nav-item.active::after { background: #00c7d9; }
+
+    .theme-switcher {
+      position: absolute;
+      z-index: 80;
+      top: 36px;
+      left: 50%;
+      transform: translateX(-50%);
+      display: grid;
+      grid-template-columns: repeat(3, auto);
+      gap: 3px;
+      padding: 3px;
+      border: 1px solid rgba(238, 243, 240, .2);
+      border-radius: 999px;
+      background: rgba(5, 12, 15, .72);
+      box-shadow: 0 8px 24px rgba(0, 0, 0, .22);
+      backdrop-filter: blur(14px);
+    }
+    .theme-switcher a {
+      min-width: 86px;
+      padding: 7px 12px 8px;
+      border-radius: 999px;
+      color: rgba(238, 243, 240, .68);
+      font-size: 15px;
+      line-height: 17px;
+      font-weight: 650;
+      letter-spacing: .01em;
+      text-align: center;
+      text-decoration: none;
+    }
+    .theme-switcher a:hover { color: #fff; background: rgba(255, 255, 255, .08); }
+    body[data-theme="gallery"] .theme-switcher [data-theme-link="gallery"],
+    body[data-theme="cinema"] .theme-switcher [data-theme-link="cinema"],
+    body[data-theme="launcher"] .theme-switcher [data-theme-link="launcher"] {
+      color: #071318;
+      background: #eef3f0;
+      box-shadow: 0 2px 10px rgba(0, 0, 0, .18);
+    }
+
+    .launcher {
+      position: absolute;
+      inset: 0;
+      overflow: hidden;
+      color: #12262d;
+      background:
+        linear-gradient(90deg, rgba(21, 61, 72, .055) 1px, transparent 1px) 112px 0 / 84px 84px,
+        linear-gradient(rgba(21, 61, 72, .055) 1px, transparent 1px) 112px 0 / 84px 84px,
+        #e9ede8;
+      font-family: "Avenir Next", "Helvetica Neue", sans-serif;
+    }
+    .launcher::after {
+      content: "";
+      position: absolute;
+      z-index: 0;
+      top: -260px;
+      right: -160px;
+      width: 720px;
+      height: 720px;
+      border-radius: 50%;
+      background: radial-gradient(circle, rgba(103, 219, 194, .26), rgba(103, 219, 194, 0) 69%);
+      pointer-events: none;
+    }
+    .launcher .top-meta {
+      color: #18343c;
+      text-shadow: none;
+    }
+    .launcher .weather-dot {
+      background: #168879;
+      box-shadow: 0 0 0 5px rgba(22, 136, 121, .12);
+    }
+    body[data-theme="launcher"] .sidebar {
+      background: #12323b;
+      border-right-color: rgba(255, 255, 255, .12);
+    }
+    body[data-theme="launcher"] .nav-item { color: rgba(238, 247, 244, .72); }
+    body[data-theme="launcher"] .nav-item.profile { color: #537178; background: #e1e9e6; }
+    body[data-theme="launcher"] .nav-item.active { color: #d9ff70; background: rgba(217, 255, 112, .12); }
+    body[data-theme="launcher"] .nav-item.active::after { background: #d9ff70; }
+    body[data-theme="launcher"] .theme-switcher {
+      border-color: rgba(18, 50, 59, .14);
+      background: rgba(235, 239, 234, .82);
+      box-shadow: 0 8px 24px rgba(23, 54, 60, .11);
+    }
+    body[data-theme="launcher"] .theme-switcher a { color: rgba(18, 50, 59, .62); }
+    body[data-theme="launcher"] .theme-switcher a:hover { color: #12323b; background: rgba(18, 50, 59, .06); }
+    body[data-theme="launcher"] .theme-switcher [data-theme-link="launcher"] {
+      color: #f5f7f2;
+      background: #12323b;
+    }
+    .launcher-head {
+      position: absolute;
+      z-index: 2;
+      top: 45px;
+      left: 168px;
+    }
+    .launcher-kicker {
+      color: #168879;
+      font-size: 14px;
+      line-height: 18px;
+      font-weight: 760;
+      letter-spacing: .16em;
+      text-transform: uppercase;
+    }
+    .launcher-title {
+      margin: 3px 0 0;
+      color: #12323b;
+      font-size: 38px;
+      line-height: 46px;
+      font-weight: 720;
+      letter-spacing: -.035em;
+    }
+    .launcher-app-section {
+      position: absolute;
+      z-index: 2;
+      top: 142px;
+      left: 168px;
+      right: 72px;
+    }
+    .launcher-section-head {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      margin-bottom: 14px;
+    }
+    .launcher-section-head h2 {
+      margin: 0;
+      color: #12323b;
+      font-size: 25px;
+      line-height: 32px;
+      font-weight: 720;
+      letter-spacing: -.015em;
+    }
+    .launcher-section-head span {
+      color: #61747a;
+      font-size: 15px;
+      line-height: 22px;
+      font-weight: 600;
+    }
+    .launcher-apps {
+      display: grid;
+      grid-template-columns: repeat(10, minmax(0, 1fr));
+      gap: 13px;
+    }
+    .launcher-app {
+      min-width: 0;
+      height: 166px;
+      padding: 16px 10px 12px;
+      border: 1px solid rgba(18, 50, 59, .1);
+      border-radius: 22px;
+      background: rgba(250, 252, 248, .86);
+      box-shadow: 0 11px 26px rgba(32, 61, 65, .08);
+      text-align: center;
+    }
+    .launcher-app .app-icon {
+      width: 96px;
+      height: 96px;
+      margin: 0 auto;
+      border-radius: 22px;
+      box-shadow: 0 7px 18px rgba(22, 48, 54, .16);
+    }
+    .launcher-app .live-icon img { width: 84px; height: 84px; transform: none; }
+    .launcher-app .app-label {
+      margin-top: 8px;
+      overflow: hidden;
+      color: #263c42;
+      font-size: 16px;
+      line-height: 21px;
+      font-weight: 650;
+      text-overflow: ellipsis;
+    }
+    .launcher-app.focus {
+      border-color: #167fda;
+      background: #fff;
+      box-shadow: 0 0 0 3px #167fda, 0 15px 30px rgba(22, 127, 218, .18);
+    }
+    .launcher-app.focus .app-icon::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      border: 3px solid rgba(255, 255, 255, .82);
+      border-radius: 22px;
+      pointer-events: none;
+    }
+    .launcher-watch-section {
+      position: absolute;
+      z-index: 2;
+      top: 398px;
+      left: 168px;
+      right: 72px;
+    }
+    .launcher-watch-section .launcher-section-head { margin-bottom: 12px; }
+    .launcher-list {
+      display: grid;
+      gap: 9px;
+    }
+    .launcher-watch {
+      display: grid;
+      grid-template-columns: 158px 390px minmax(260px, 1fr) 170px 92px;
+      align-items: center;
+      gap: 22px;
+      height: 104px;
+      padding: 7px 18px 7px 7px;
+      border: 1px solid rgba(18, 50, 59, .09);
+      border-radius: 16px;
+      background: rgba(250, 252, 248, .78);
+      box-shadow: 0 8px 24px rgba(32, 61, 65, .055);
+    }
+    .launcher-watch.focus {
+      border-color: #167fda;
+      background: #fff;
+      box-shadow: 0 0 0 2px #167fda, 0 12px 26px rgba(22, 127, 218, .13);
+    }
+    .launcher-thumb {
+      width: 158px;
+      height: 88px;
+      border-radius: 11px;
+      background-size: cover;
+      background-position: center;
+    }
+    .launcher-watch-copy { min-width: 0; }
+    .launcher-watch-title {
+      overflow: hidden;
+      color: #12323b;
+      font-size: 22px;
+      line-height: 28px;
+      font-weight: 720;
+      letter-spacing: -.012em;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .launcher-watch-meta {
+      margin-top: 4px;
+      color: #61747a;
+      font-size: 15px;
+      line-height: 21px;
+      font-weight: 600;
+    }
+    .launcher-progress {
+      height: 7px;
+      overflow: hidden;
+      border-radius: 99px;
+      background: #d7dfdb;
+    }
+    .launcher-progress span {
+      display: block;
+      height: 100%;
+      border-radius: inherit;
+      background: #168879;
+    }
+    .launcher-source {
+      color: #41565d;
+      font-size: 16px;
+      line-height: 22px;
+      font-weight: 650;
+    }
+    .launcher-remaining {
+      color: #12323b;
+      font-size: 17px;
+      line-height: 22px;
+      font-weight: 720;
+      text-align: right;
+    }
+
+    .only-gallery, .only-cinema, .only-launcher { display: none; }
+    body[data-theme="gallery"] .only-gallery { display: block; }
+    body[data-theme="cinema"] .only-cinema { display: block; }
+    body[data-theme="launcher"] .only-launcher { display: block; }
+  </style>
+</head>
+<body>
+  <main class="screen">
+    <aside class="sidebar" aria-label="Samsung navigation">
+      <div class="nav-item profile"><svg viewBox="0 0 32 32"><circle cx="16" cy="11" r="5" fill="currentColor" stroke="none"/><path d="M6 27c1.3-6.1 5-9 10-9s8.7 2.9 10 9" fill="currentColor" stroke="none"/></svg></div>
+      <div class="nav-item"><svg viewBox="0 0 32 32"><circle cx="14" cy="14" r="8"/><path d="m20 20 7 7"/></svg></div>
+      <div class="nav-item"><svg viewBox="0 0 32 32"><rect x="4" y="6" width="24" height="16" rx="2"/><path d="m12 27 4-5 4 5"/></svg></div>
+      <div class="nav-item"><svg viewBox="0 0 32 32"><path d="M16 16C7 16 5 8 9 6c4-2 7 4 7 10Zm0 0c0-9 8-11 10-7 2 4-4 7-10 7Zm0 0c9 0 11 8 7 10-4 2-7-4-7-10Zm0 0c0 9-8 11-10 7-2-4 4-7 10-7Z"/></svg></div>
+      <div class="nav-item"><svg viewBox="0 0 32 32"><path d="M8 12h16l4 10a4 4 0 0 1-7 4l-2-3h-6l-2 3a4 4 0 0 1-7-4l4-10Z"/><path d="M11 17h5m-2.5-2.5v5M22 16v.1M25 19v.1"/></svg></div>
+      <div class="nav-item active"><svg viewBox="0 0 32 32"><path d="m4 15 12-10 12 10v13H4Z"/><path d="M12 28v-8h8v8"/></svg></div>
+      <div class="spacer"></div>
+      <div class="nav-item"><svg viewBox="0 0 32 32"><circle cx="16" cy="16" r="4"/><path d="M16 3v4m0 18v4M3 16h4m18 0h4M7 7l3 3m12 12 3 3m0-18-3 3M10 22l-3 3"/></svg></div>
+      <div class="nav-item"><svg viewBox="0 0 32 32"><path d="M10 5h12v4l3 3v8c0 5-3 8-9 10-6-2-9-5-9-10v-8l3-3Z"/><path d="M16 15v7"/></svg></div>
+    </aside>
+
+    <nav class="theme-switcher" aria-label="Concept theme">
+      <a href="?theme=gallery" data-theme-link="gallery">Gallery</a>
+      <a href="?theme=cinema" data-theme-link="cinema">Cinema</a>
+      <a href="?theme=launcher" data-theme-link="launcher">Launcher</a>
+    </nav>
+
+    <section class="gallery only-gallery">
+      <div class="top-meta"><span class="weather"><span class="weather-dot"></span> 64°</span><span>10:42</span></div>
+      <div class="gallery-caption"><strong>Blue Hour, Catskills</strong>Private collection</div>
+      <div class="gallery-shelf">
+        <section>
+          <h2 class="section-title">Apps</h2>
+          <div class="app-row">
+            <div class="app-tile focus"><div class="app-icon live-icon"><img src="../../frame_debloat/home_surface/live-tv.png" alt=""></div><div class="app-label">Live TV</div></div>
+            <div class="app-tile"><div class="app-icon bg-hbo"><span class="brand hbo">HBO<br>max</span></div><div class="app-label">HBO Max</div></div>
+            <div class="app-tile"><div class="app-icon bg-prime"><span class="brand prime">prime<br>video⌣</span></div><div class="app-label">Prime Video</div></div>
+            <div class="app-tile"><div class="app-icon bg-netflix"><span class="brand netflix">NETFLIX</span></div><div class="app-label">Netflix</div></div>
+            <div class="app-tile"><div class="app-icon bg-disney"><span class="brand disney">Disney+</span></div><div class="app-label">Disney+</div></div>
+            <div class="app-tile"><div class="app-icon bg-hulu"><span class="brand hulu">hulu</span></div><div class="app-label">Hulu</div></div>
+          </div>
+        </section>
+        <div class="gallery-divider"></div>
+        <section>
+          <h2 class="section-title">Continue Watching</h2>
+          <div class="continue-row">
+            <div class="continue-item"><div class="continue-image" style="background-image:url('assets/continue-matchbox.png')"><div class="progress"><span style="width:76%"></span></div></div><div class="continue-title">Matchbox</div></div>
+            <div class="continue-item"><div class="continue-image" style="background-image:url('assets/continue-outsider.png')"><div class="progress"><span style="width:31%"></span></div></div><div class="continue-title">The G</div></div>
+            <div class="continue-item"><div class="continue-image" style="background-image:url('assets/continue-kangaroo.png')"><div class="progress"><span style="width:58%"></span></div></div><div class="continue-title">Kangaroo Valley</div></div>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <section class="cinema only-cinema">
+      <div class="top-meta"><span class="weather"><span class="weather-dot"></span> 64°</span><span>10:42</span></div>
+      <div class="cinema-hero"></div>
+      <div class="cinema-copy">
+        <div class="eyebrow">CONTINUE WATCHING</div>
+        <h1 class="cinema-title">Night Passage</h1>
+        <div class="cinema-subtitle">Episode 4 · The last train north</div>
+        <div class="track"><span></span></div>
+        <div class="resume-hint"><b>▶</b> Resume · 28 min left</div>
+      </div>
+      <div class="filmstrip">
+        <div class="film-card generated focus selected"><div class="progress"><span style="width:62%"></span></div></div>
+        <div class="film-card" style="background-image:url('assets/continue-matchbox.png')"><div class="progress"><span style="width:76%"></span></div></div>
+        <div class="film-card art-2" style="background-image:url('assets/continue-outsider.png')"><div class="progress"><span style="width:31%"></span></div></div>
+        <div class="film-card art-3" style="background-image:url('assets/continue-kangaroo.png')"><div class="progress"><span style="width:58%"></span></div></div>
+        <div class="film-card" style="background-image:url('assets/gallery-art.png'); background-position: center 65%"><div class="progress"><span style="width:18%"></span></div></div>
+      </div>
+      <section class="cinema-shelf">
+        <h2>Apps</h2>
+        <div class="cinema-apps">
+          <div class="cinema-app"><div class="app-icon live-icon"><img src="../../frame_debloat/home_surface/live-tv.png" alt=""></div><div class="app-label">Live TV</div></div>
+          <div class="cinema-app"><div class="app-icon bg-hbo"><span class="brand hbo">HBO<br>max</span></div><div class="app-label">HBO Max</div></div>
+          <div class="cinema-app"><div class="app-icon bg-prime"><span class="brand prime">prime<br>video⌣</span></div><div class="app-label">Prime Video</div></div>
+          <div class="cinema-app"><div class="app-icon bg-netflix"><span class="brand netflix">NETFLIX</span></div><div class="app-label">Netflix</div></div>
+          <div class="cinema-app"><div class="app-icon bg-disney"><span class="brand disney">Disney+</span></div><div class="app-label">Disney+</div></div>
+          <div class="cinema-app"><div class="app-icon bg-hulu"><span class="brand hulu">hulu</span></div><div class="app-label">Hulu</div></div>
+          <div class="cinema-app"><div class="app-icon bg-apple"><span class="brand apple">tv</span></div><div class="app-label">Apple TV</div></div>
+          <div class="cinema-app"><div class="app-icon" style="background:#0757d8"><span class="brand" style="font-size:17px;color:#fff;letter-spacing:-.02em">Paramount+</span></div><div class="app-label">Paramount+</div></div>
+          <div class="cinema-app"><div class="app-icon" style="background:#080909"><span class="brand" style="font-size:18px;color:#eee;letter-spacing:-.02em">peacock<span style="color:#e2b655">•••</span></span></div><div class="app-label">Peacock</div></div>
+          <div class="cinema-app"><div class="app-icon" style="background:#18343c"><span style="font-size:44px">⌂</span></div><div class="app-label">SmartThings</div></div>
+        </div>
+      </section>
+    </section>
+
+    <section class="launcher only-launcher">
+      <div class="top-meta"><span class="weather"><span class="weather-dot"></span> 64°</span><span>10:42</span></div>
+      <header class="launcher-head">
+        <div class="launcher-kicker">Direct access</div>
+        <h1 class="launcher-title">Home</h1>
+      </header>
+
+      <section class="launcher-app-section">
+        <div class="launcher-section-head"><h2>Your apps</h2><span>10 slots · no scrolling</span></div>
+        <div class="launcher-apps">
+          <div class="launcher-app focus"><div class="app-icon live-icon"><img src="../../frame_debloat/home_surface/live-tv.png" alt=""></div><div class="app-label">Live TV</div></div>
+          <div class="launcher-app"><div class="app-icon bg-hbo"><span class="brand hbo">HBO<br>max</span></div><div class="app-label">HBO Max</div></div>
+          <div class="launcher-app"><div class="app-icon bg-prime"><span class="brand prime">prime<br>video⌣</span></div><div class="app-label">Prime Video</div></div>
+          <div class="launcher-app"><div class="app-icon bg-netflix"><span class="brand netflix">NETFLIX</span></div><div class="app-label">Netflix</div></div>
+          <div class="launcher-app"><div class="app-icon bg-disney"><span class="brand disney">Disney+</span></div><div class="app-label">Disney+</div></div>
+          <div class="launcher-app"><div class="app-icon bg-hulu"><span class="brand hulu">hulu</span></div><div class="app-label">Hulu</div></div>
+          <div class="launcher-app"><div class="app-icon bg-apple"><span class="brand apple">tv</span></div><div class="app-label">Apple TV</div></div>
+          <div class="launcher-app"><div class="app-icon" style="background:#0757d8"><span class="brand" style="font-size:17px;color:#fff;letter-spacing:-.02em">Paramount+</span></div><div class="app-label">Paramount+</div></div>
+          <div class="launcher-app"><div class="app-icon" style="background:#080909"><span class="brand" style="font-size:18px;color:#eee;letter-spacing:-.02em">peacock<span style="color:#e2b655">•••</span></span></div><div class="app-label">Peacock</div></div>
+          <div class="launcher-app"><div class="app-icon" style="background:#18343c"><span style="font-size:44px;color:#f5f7f2">⌂</span></div><div class="app-label">SmartThings</div></div>
+        </div>
+      </section>
+
+      <section class="launcher-watch-section">
+        <div class="launcher-section-head"><h2>Continue Watching</h2><span>Play from where you left off</span></div>
+        <div class="launcher-list">
+          <div class="launcher-watch">
+            <div class="launcher-thumb" style="background-image:url('assets/cinema-hero.png'); background-position:72% center"></div>
+            <div class="launcher-watch-copy"><div class="launcher-watch-title">Night Passage</div><div class="launcher-watch-meta">Episode 4 · The last train north</div></div>
+            <div class="launcher-progress"><span style="width:62%"></span></div><div class="launcher-source">HBO Max</div><div class="launcher-remaining">28 min</div>
+          </div>
+          <div class="launcher-watch">
+            <div class="launcher-thumb" style="background-image:url('assets/continue-matchbox.png')"></div>
+            <div class="launcher-watch-copy"><div class="launcher-watch-title">Matchbox</div><div class="launcher-watch-meta">Movie · Action comedy</div></div>
+            <div class="launcher-progress"><span style="width:76%"></span></div><div class="launcher-source">Apple TV</div><div class="launcher-remaining">31 min</div>
+          </div>
+          <div class="launcher-watch">
+            <div class="launcher-thumb" style="background-image:url('assets/continue-outsider.png')"></div>
+            <div class="launcher-watch-copy"><div class="launcher-watch-title">The G</div><div class="launcher-watch-meta">Episode 6 · False witness</div></div>
+            <div class="launcher-progress"><span style="width:31%"></span></div><div class="launcher-source">Prime Video</div><div class="launcher-remaining">42 min</div>
+          </div>
+          <div class="launcher-watch">
+            <div class="launcher-thumb" style="background-image:url('assets/continue-kangaroo.png')"></div>
+            <div class="launcher-watch-copy"><div class="launcher-watch-title">Kangaroo Valley</div><div class="launcher-watch-meta">Documentary · Nature</div></div>
+            <div class="launcher-progress"><span style="width:58%"></span></div><div class="launcher-source">Netflix</div><div class="launcher-remaining">24 min</div>
+          </div>
+          <div class="launcher-watch">
+            <div class="launcher-thumb" style="background-image:url('assets/gallery-art.png'); background-position:center 65%"></div>
+            <div class="launcher-watch-copy"><div class="launcher-watch-title">Blue Hour Sessions</div><div class="launcher-watch-meta">Episode 2 · Catskills</div></div>
+            <div class="launcher-progress"><span style="width:18%"></span></div><div class="launcher-source">Disney+</div><div class="launcher-remaining">49 min</div>
+          </div>
+        </div>
+      </section>
+    </section>
+  </main>
+  <script>
+    const requestedTheme = new URLSearchParams(location.search).get("theme");
+    const theme = ["gallery", "cinema", "launcher"].includes(requestedTheme) ? requestedTheme : "gallery";
+    document.body.dataset.theme = theme;
+    document.title = `Frame Home · ${theme[0].toUpperCase()}${theme.slice(1)}`;
+  </script>
+</body>
+</html>

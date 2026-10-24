@@ -34,6 +34,57 @@ Without `--execute`, the command validates arguments and the local owner-state l
 
 Each executed run creates one mode-0600 JSONL evidence stream and one mode-0600 summary JSON. The default `benchmarks/results/` directory is mode 0700 and ignored by the benchmark `.gitignore`. A custom output directory must be outside every Git checkout. The evidence contains device identity, exact PIDs, raw process and system counters, and attestation output; keep it access-controlled.
 
+Every executed run now records a `managed_candidate_attestation` raw event and a matching `managed_candidate` summary object. They contain the exact manifest `bundle_sha256` map, the separate `ViewPluginPageFrameSurface.dll` SHA-256, and the starting Home theme. These are additive schema-1 fields, so existing result readers can continue to consume the prior fields.
+
+Two optional expectation gates bind a run to the intended candidate:
+
+```sh
+python -m benchmarks.home_benchmark \
+  --tv 192.168.1.50 \
+  --cold-home \
+  --expect-managed-dll-sha256 "$EXPECTED_DLL_SHA256" \
+  --expect-starting-theme gallery \
+  --trials 4 \
+  --execute
+```
+
+The SHA-256 argument must contain exactly 64 hexadecimal characters and is normalized to lowercase. The theme must be one of the repository-supported managed themes. After authenticated read-only queries establish the managed manifest and theme, either mismatch is written to the raw evidence and refuses the run before the benchmark schedule, trace setup, or Home mutation begins. Runs without these flags retain the previous behavior.
+
+For a release-gate cold comparison, `--release-gate` is an additional opt-in exit gate:
+
+```sh
+python -m benchmarks.home_benchmark \
+  --tv 192.168.1.50 \
+  --cold-home \
+  --protocol mirrored \
+  --blocks 2 \
+  --trials 4 \
+  --expect-managed-dll-sha256 "$EXPECTED_DLL_SHA256" \
+  --expect-starting-theme gallery \
+  --release-gate \
+  --execute
+```
+
+The release gate requires both exact candidate expectations, at least two mirrored blocks, and at least four measured trials per phase. For two blocks this means all eight phases and 16 measured samples per condition. It passes only after the benchmark completes with zero errors and verified restoration, the managed primary `cold_start_to_opaque_uptime_ms` aggregate median and nearest-rank p95 are both strictly below stock, every requested complete-block primary stock-minus-managed uptime effect is positive, and both adjacent pairs in every block have positive primary uptime effects. Wall-clock timings remain diagnostic and do not decide the gate. The dispatch-to-`app_launcher`-return distributions and pair effects also remain in the evidence but do not decide this gate. A non-passing gate is explicit in `release_gate.status`, lists its failed checks, and makes the command exit nonzero; the benchmark `status` still describes whether collection and restoration themselves completed. Without `--release-gate`, `release_gate.status` is `not_requested` and exit behavior is unchanged. This is a deterministic evidence acceptance rule, not a statistical significance test.
+
+## Completed current-candidate evidence
+
+The finished private raw stream `home-benchmark-20261024T190153Z-e6cd3cdb.jsonl`, SHA-256 `9a2bee7920c3decf3bfdfae38a538797cd08aae891bce97fe5cd653e75594e5d`, attested `ViewPluginPageFrameSurface.dll` SHA-256 `e1febec073c31faa71626ac75b2875a9ce83aea7edef337ebd9e274af422cbc2` with the starting theme set to Cinema. The target was the owned `QN55LS03FAFXZA` on firmware `T-PTMFAKUC-0090-1301.0`, within boot `034479c3-225b-4fa9-a8ce-e1ef4b8e6ad9`.
+
+The run completed two mirrored blocks, all eight requested phases, four measured trials per phase, and 16 measured samples per condition. It recorded zero errors, verified restoration of managed Home and the starting Cinema theme, and passed the harness's then-current wall-clock release gate. The monotonic values below were recomputed directly from the retained raw samples and satisfy every aggregate, complete-block, and adjacent-pair comparison required by the current uptime gate, but the old live summary is retained as the wall-clock receipt it actually produced.
+
+After the benchmark-only theme-retention path was corrected, two one-pair live regression canaries exercised the same exact DLL from Gallery and Launcher. Gallery raw evidence `home-benchmark-20261024T200650Z-c926aea0.jsonl` has SHA-256 `7e2ae7d64e3184fdc5151240c0aea651875a535893bba91467ac8ffbcdc8e358`; Launcher raw evidence `home-benchmark-20261024T201954Z-dd351bc1.jsonl` has SHA-256 `ac5053633202ab3bfe26fe2f517bed9fd6b0f55e195c03c439df4a2f9080177a`. Each completed one stock and one managed measured trial with one discarded warmup per condition, recorded zero errors, and verified exact managed restoration to its starting theme. They are regression canaries, not release-gate performance runs.
+
+| Metric | Stock | Managed | Stock − managed |
+| --- | ---: | ---: | ---: |
+| Monotonic cold-start envelope → first sole-opaque CSFS observation | 2,840 ms median; 3,100 ms nearest-rank p95/max; 2,240–3,100 ms range | 2,265 ms median; 2,410 ms nearest-rank p95/max; 2,160–2,410 ms range | **+575 ms median; +690 ms p95** |
+| Endpoint combined CSFS + HomeMedia PSS | 119,903 kB median | 106,860.5 kB median | +13,042.5 kB |
+| Endpoint combined CSFS + HomeMedia RSS | 200,762 kB median | 185,838 kB median | +14,924 kB |
+
+Managed reached the observed endpoint 575 ms earlier at the median, a 20.2% reduction relative to stock, and 690 ms earlier at p95, a 22.3% reduction. The two complete-block median uptime effects were +580 ms and +560 ms. The four adjacent mirrored phase-pair uptime effects were +605 ms, +570 ms, +295 ms, and +630 ms; all requested primary comparisons therefore favoured managed. The retained run sampled uptime immediately outside two diagnostic wall-clock reads, so these values are labeled a cold-start envelope. The absolute wall-versus-uptime difference was at most 69 ms in any measured sample, and both clocks agreed on every aggregate, block, and adjacent-pair direction. Current code places the uptime samples directly around dispatch and the successful compositor observation.
+
+The memory rows are descriptive same-boot snapshots captured after the readiness endpoint. They are not peak measurements and do not establish a general memory reduction. The raw stream remains private because it contains device and process evidence; its name and digest identify the exact source for recomputation.
+
 ## State and identity gates
 
 ### Installer journal mode
@@ -122,7 +173,7 @@ The compositor switch `key_input_ttrace_enable` is write-only on the tested firm
 
 Cold mode evaluates only the first `Top level windows` block returned by `enlightenment_info -topvwins`. It discovers the character offset of the `Opaq` column from that block's header and reads every numbered row at that fixed slice until the second `Top level windows` marker or end of output, so spaces inside earlier columns do not move the value. Separator and layer-label lines inside the first block are ignored because the live output places them between numbered layer groups. The observed domain is `-1` for non-opaque and `1` for opaque; any other or malformed numbered-row value invalidates the predicate. Readiness requires exactly one row with `Opaq=1`, requires that row to contain the exact CSFS executable path token `/opt/usr/apps/com.samsung.tv.csfs/bin/csfs.dll`, and rejects every additional opaque top window even when intervening rows are non-opaque.
 
-The primary metrics, `cold_start_to_opaque_wall_ms` and `cold_start_to_opaque_uptime_ms`, start immediately before the prescribed CSFS start dispatch and end at the first observed sole-opaque CSFS poll. They are upper bounds because observation follows the successful `app_launcher` return and compositor query. The secondary `cold_start_dispatch_to_return_wall_ms` and `cold_start_dispatch_to_return_uptime_ms` metrics cover dispatch through successful launcher return. Cold mode emits no `home_to_opaque` metric. The uptime rendering has centisecond precision, so the wall-clock metrics are more precise. Predicate execution and command overhead add to observation spacing.
+The primary release-gate metric, `cold_start_to_opaque_uptime_ms`, starts immediately before the prescribed CSFS start dispatch and ends at the first observed sole-opaque CSFS poll. Its wall-clock counterpart, `cold_start_to_opaque_wall_ms`, covers the same interval but is diagnostic only. The secondary uptime metric `cold_start_dispatch_to_return_uptime_ms` covers dispatch through successful launcher return, with `cold_start_dispatch_to_return_wall_ms` retained as its wall-clock diagnostic. Cold mode emits no `home_to_opaque` metric. TV uptime is monotonic and has centisecond precision; the wall clock has finer displayed resolution but can be adjusted, so that resolution does not make it the release-gate clock. These values are observation upper bounds because readiness follows successful `app_launcher` return and a compositor query. Predicate execution and command overhead add to observation spacing.
 
 This endpoint means the freshly launched CSFS process was first observed as the sole opaque top window. It does not establish the exact earlier instant when opacity changed, that every card finished loading, that the panel emitted the final photons, or that network content completed.
 
@@ -132,7 +183,7 @@ After timestamping and rechecking that endpoint, the same trial captures `Pss`, 
 
 Before every Home key, the TV launches `com.samsung.tv.aria-video` and polls `enlightenment_info -topvwins` until exactly one opaque top window belongs to that source and no other opaque top window exists. After the source settle it checks the predicate again, records `date +%s.%N` and `/proc/uptime`, injects `/usr/bin/enlightenment_input_key XF86Home`, and applies the analogous exact predicate to `com.samsung.tv.csfs`.
 
-`home_to_opaque_wall_ms` is the TV wall-clock difference from injection to the first successful CSFS predicate. `home_to_opaque_uptime_ms` is the accompanying `/proc/uptime` delta. The tested uptime rendering has centisecond precision, so the wall-clock metric is more precise. The controller sleeps the configured fixed interval between unsuccessful polls, 25 ms by default, and retains every poll timestamp. Predicate execution and command overhead add to observation spacing.
+`home_to_opaque_wall_ms` is the TV wall-clock difference from injection to the first successful CSFS predicate. `home_to_opaque_uptime_ms` is the accompanying monotonic `/proc/uptime` delta. This original full-mode measurement is retained for historical evidence compatibility and does not decide the cold renderer release gate. The controller sleeps the configured fixed interval between unsuccessful polls, 25 ms by default, and retains every poll timestamp. Predicate execution and command overhead add to observation spacing.
 
 This endpoint means Home became the sole opaque top window. It does not establish that every card finished loading, that the panel emitted the final photons, or that network content completed.
 
@@ -159,6 +210,6 @@ In that mode, the CPU and fault interval spans only the measured trial batch for
 
 ## Interpretation
 
-The summary provides descriptive medians, nearest-rank p95 values, ranges, and within-block stock-minus-managed median timing differences. For cold mirrored runs, `adjacent_phase_pair_median_differences_ms` also reports positions 0-1 and 2-3 from each exact complete block. It reduces each phase to its measured-trial median for cold start-to-opaque and dispatch-to-return, records whether managed or stock came first, and subtracts the managed phase median from the stock phase median. Incomplete blocks contribute no pair effects. These pair effects are descriptive phase-median units, not independent trial samples or tests of statistical significance. Two mirrored blocks counterbalance which condition comes first, but cache warmth, background jobs, content state, thermal behavior, and other same-boot drift can still differ across positions.
+The summary provides descriptive medians, nearest-rank p95 values, ranges, and within-block stock-minus-managed median timing differences. For cold mirrored runs, `adjacent_phase_pair_median_differences_ms` also reports positions 0-1 and 2-3 from each exact complete block. It reduces each phase to its measured-trial median for cold start-to-opaque and dispatch-to-return, records whether managed or stock came first, and subtracts the managed phase median from the stock phase median. The release gate evaluates the monotonic uptime fields; corresponding wall-clock fields remain diagnostic. Incomplete blocks contribute no pair effects. These pair effects are descriptive phase-median units, not independent trial samples or tests of statistical significance. Two mirrored blocks counterbalance which condition comes first, but cache warmth, background jobs, content state, thermal behavior, and other same-boot drift can still differ across positions.
 
 The stock condition restores Samsung's Home surface while the rest of the managed debloat state stays constant. It is not a fully stock television. Do not compare these measurements with snapshots from different boots, boot ages, devices, or workloads.

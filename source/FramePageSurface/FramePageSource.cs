@@ -551,7 +551,8 @@ public sealed class OwnedTabMediaView : PageViewBase
 public enum ScaffoldTheme
 {
     Gallery,
-    Cinema
+    Cinema,
+    Launcher
 }
 
 // Source-owned 1920x1080 interactive layout. Stock CompCSFS actions are
@@ -595,31 +596,78 @@ public sealed class FrameRendererSurface : IDisposable
         private readonly ImageView artwork;
         private readonly TextBox title;
         private readonly TextBox provider;
+        private readonly TextBox context;
+        private readonly TextBox remaining;
         private readonly View progressFill;
-        private readonly float width;
+        private readonly float progressWidth;
+        private readonly bool launcherStyle;
+        private string appliedTitle;
+        private string appliedProvider;
+        private string appliedContext;
+        private string appliedRemaining;
+        private float? appliedProgressWidth;
+        private bool? appliedArtworkVisible;
+        private bool? appliedRootVisible;
 
         internal ContinueWatchingCard(string name, float x, float y,
-            float width, float height, float cornerRadius, bool cinemaStyle)
+            float width, float height, float cornerRadius, bool cinemaStyle,
+            bool launcherStyle = false)
         {
-            this.width = width;
+            this.launcherStyle = launcherStyle;
             title = null;
             provider = null;
+            context = null;
+            remaining = null;
             Root = NewLayout(name, x, y, width, height);
-            ((View)Root).ClippingMode = ClippingModeType.ClipToBoundingBox;
-            ((View)Root).CornerRadius = new Vector4(
+            View rootView = (View)Root;
+            rootView.ClippingMode = ClippingModeType.ClipToBoundingBox;
+            rootView.CornerRadius = new Vector4(
                 cornerRadius, cornerRadius, cornerRadius, cornerRadius);
-            ((View)Root).CornerRadiusPolicy = VisualTransformPolicyType.Absolute;
-            ((View)Root).Focusable = true;
-
-            Add(Root, Plate(name + ".Background", 0f, 0f, width, height,
-                cinemaStyle ? 0.063f : 0.027f,
-                cinemaStyle ? 0.090f : 0.075f,
-                cinemaStyle ? 0.102f : 0.094f, 1f, false));
-            artwork = DynamicImage(name + ".Artwork", 0f, 0f, width, height);
+            rootView.CornerRadiusPolicy = VisualTransformPolicyType.Absolute;
+            rootView.Focusable = true;
+            rootView.BackgroundColor = new Color(
+                launcherStyle ? 0.980f : (cinemaStyle ? 0.063f : 0.027f),
+                launcherStyle ? 0.988f : (cinemaStyle ? 0.090f : 0.075f),
+                launcherStyle ? 0.973f : (cinemaStyle ? 0.102f : 0.094f),
+                launcherStyle ? 0.96f : 1f);
+            float artworkX = launcherStyle ? 7f : 0f;
+            float artworkY = launcherStyle ? 8f : 0f;
+            float artworkWidth = launcherStyle ? 158f : width;
+            float artworkHeight = launcherStyle ? 88f : height;
+            artwork = DynamicImage(name + ".Artwork", artworkX, artworkY,
+                artworkWidth, artworkHeight);
             artwork.FittingMode = FittingModeType.ScaleToFill;
+            if (launcherStyle)
+            {
+                artwork.CornerRadius = new Vector4(11f, 11f, 11f, 11f);
+                artwork.CornerRadiusPolicy = VisualTransformPolicyType.Absolute;
+            }
             Add(Root, artwork);
 
-            if (!cinemaStyle)
+            if (launcherStyle)
+            {
+                title = CinemaLabel(String.Empty, 190f, 11f, 390f, 32f,
+                    21, PaperInk);
+                context = CinemaLabel(String.Empty, 190f, 47f, 390f, 27f,
+                    15, PaperSecondary);
+                Add(Root, title);
+                Add(Root, context);
+
+                Add(Root, Plate(name + ".ProgressTrack", 610f, 49f,
+                    500f, 7f, 0.843f, 0.875f, 0.859f, 1f, false));
+                progressFill = Plate(name + ".ProgressFill", 610f, 49f,
+                    0f, 7f, 0.086f, 0.533f, 0.475f, 1f, false);
+                progressWidth = 500f;
+                Add(Root, progressFill);
+
+                provider = CinemaLabel(String.Empty, 1152f, 34f, 210f, 32f,
+                    16, PaperSecondary);
+                remaining = CinemaLabel(String.Empty, 1392f, 34f, 220f, 32f,
+                    17, PaperInk, centered: true);
+                Add(Root, provider);
+                Add(Root, remaining);
+            }
+            else if (!cinemaStyle)
             {
                 const float metadataHeight = 62f;
                 Add(Root, Plate(name + ".MetadataScrim", 0f,
@@ -633,14 +681,24 @@ public sealed class FrameRendererSurface : IDisposable
                     13, SecondaryIvory);
                 Add(Root, title);
                 Add(Root, provider);
+                Add(Root, Plate(name + ".ProgressTrack", 0f, height - 4f,
+                    width, 4f, 0.72f, 0.69f, 0.66f, 0.34f, false));
+                progressFill = Plate(name + ".ProgressFill", 0f, height - 4f,
+                    0f, 4f, 0.78f, 0.545f, 0.337f, 1f, false);
+                progressWidth = width;
+                Add(Root, progressFill);
             }
-
-            Add(Root, Plate(name + ".ProgressTrack", 0f, height - 4f,
-                width, 4f, 0.72f, 0.69f, 0.66f, 0.34f, false));
-            progressFill = Plate(name + ".ProgressFill", 0f, height - 4f,
-                0f, 4f, 0.78f, 0.545f, 0.337f, 1f, false);
-            Add(Root, progressFill);
-            ((View)Root).Hide();
+            else
+            {
+                Add(Root, Plate(name + ".ProgressTrack", 0f, height - 4f,
+                    width, 4f, 0.72f, 0.69f, 0.66f, 0.34f, false));
+                progressFill = Plate(name + ".ProgressFill", 0f, height - 4f,
+                    0f, 4f, 0.78f, 0.545f, 0.337f, 1f, false);
+                progressWidth = width;
+                Add(Root, progressFill);
+            }
+            rootView.Hide();
+            appliedRootVisible = false;
         }
 
         internal void Update(ContinueWatchingPresentation presentation,
@@ -648,40 +706,59 @@ public sealed class FrameRendererSurface : IDisposable
         {
             if (!available || presentation == null)
             {
-                artwork.ResourceUrl = String.Empty;
-                artwork.Hide();
-                if (title != null) title.Text = String.Empty;
-                if (provider != null) provider.Text = String.Empty;
-                progressFill.SizeWidth = 0f;
-                ((View)Root).Hide();
+                if (appliedRootVisible == false) return;
+                SetResourceUrl(artwork, String.Empty);
+                SetVisibilityIfChanged(artwork, false,
+                    ref appliedArtworkVisible);
+                SetTextIfChanged(title, String.Empty, ref appliedTitle);
+                SetTextIfChanged(provider, String.Empty, ref appliedProvider);
+                SetTextIfChanged(context, String.Empty, ref appliedContext);
+                SetTextIfChanged(remaining, String.Empty, ref appliedRemaining);
+                SetWidthIfChanged(progressFill, 0f, ref appliedProgressWidth);
+                SetVisibilityIfChanged((View)Root, false,
+                    ref appliedRootVisible);
                 return;
             }
 
+            string displayTitle = presentation.DisplayTitle;
+            if (String.IsNullOrWhiteSpace(displayTitle))
+                displayTitle = presentation.ProgramTitle;
+            string titleText = String.IsNullOrWhiteSpace(displayTitle)
+                ? "Continue Watching"
+                : displayTitle;
+            string providerText = String.IsNullOrWhiteSpace(presentation.AppName)
+                ? "Continue Watching"
+                : presentation.AppName;
             if (title != null && provider != null)
             {
-                string displayTitle = presentation.DisplayTitle;
-                if (String.IsNullOrWhiteSpace(displayTitle))
-                    displayTitle = presentation.ProgramTitle;
-                title.Text = String.IsNullOrWhiteSpace(displayTitle)
-                    ? "Continue Watching"
-                    : displayTitle;
-                provider.Text = String.IsNullOrWhiteSpace(presentation.AppName)
-                    ? "Continue Watching"
-                    : presentation.AppName;
+                SetTextIfChanged(title, titleText, ref appliedTitle);
+                SetTextIfChanged(provider, providerText, ref appliedProvider);
             }
-            progressFill.SizeWidth = width * presentation.ProgressFraction;
+            if (launcherStyle)
+            {
+                string detail = presentation.ProgramTitle;
+                if (String.Equals(detail, displayTitle,
+                    StringComparison.OrdinalIgnoreCase))
+                    detail = String.Empty;
+                string contextText = String.IsNullOrWhiteSpace(detail)
+                    ? "Resume where you left off" : detail;
+                string remainingText = presentation.DurationSeconds > 0
+                    ? FormatRemaining(presentation.RemainingSeconds) + " left"
+                    : "Ready";
+                SetTextIfChanged(context, contextText, ref appliedContext);
+                SetTextIfChanged(remaining, remainingText, ref appliedRemaining);
+            }
+            SetWidthIfChanged(progressFill,
+                progressWidth * presentation.ProgressFraction,
+                ref appliedProgressWidth);
 
-            if (String.IsNullOrWhiteSpace(presentation.ArtworkPath))
-            {
-                artwork.ResourceUrl = String.Empty;
-                artwork.Hide();
-            }
-            else
-            {
-                artwork.ResourceUrl = presentation.ArtworkPath;
-                artwork.Show();
-            }
-            ((View)Root).Show();
+            string artworkPath = String.IsNullOrWhiteSpace(presentation.ArtworkPath)
+                ? String.Empty
+                : presentation.ArtworkPath;
+            SetResourceUrl(artwork, artworkPath);
+            SetVisibilityIfChanged(artwork, artworkPath.Length != 0,
+                ref appliedArtworkVisible);
+            SetVisibilityIfChanged((View)Root, true, ref appliedRootVisible);
         }
     }
 
@@ -689,22 +766,38 @@ public sealed class FrameRendererSurface : IDisposable
     {
         internal readonly Layout Root;
         private readonly ImageView artwork;
+        private bool? appliedArtworkVisible;
+        private bool? appliedRootVisible;
 
         internal AppCard(string name, float x, float y,
-            float width, float height, float cornerRadius)
+            float width, float height, float cornerRadius,
+            bool launcherStyle = false)
         {
             Root = NewLayout(name, x, y, width, height);
-            ((View)Root).ClippingMode = ClippingModeType.ClipToBoundingBox;
-            ((View)Root).CornerRadius = new Vector4(
+            View rootView = (View)Root;
+            rootView.ClippingMode = ClippingModeType.ClipToBoundingBox;
+            rootView.CornerRadius = new Vector4(
                 cornerRadius, cornerRadius, cornerRadius, cornerRadius);
-            ((View)Root).CornerRadiusPolicy = VisualTransformPolicyType.Absolute;
-            ((View)Root).Focusable = true;
-            Add(Root, Plate(name + ".Background", 0f, 0f, width, height,
-                0.063f, 0.090f, 0.102f, 1f, false));
-            artwork = DynamicImage(name + ".Artwork", 0f, 0f, width, height);
+            rootView.CornerRadiusPolicy = VisualTransformPolicyType.Absolute;
+            rootView.Focusable = true;
+            rootView.BackgroundColor = new Color(
+                launcherStyle ? 0.980f : 0.063f,
+                launcherStyle ? 0.988f : 0.090f,
+                launcherStyle ? 0.973f : 0.102f, 1f);
+            float artworkSize = launcherStyle ? 96f : width;
+            float artworkX = launcherStyle ? (width - artworkSize) / 2f : 0f;
+            float artworkY = launcherStyle ? 16f : 0f;
+            artwork = DynamicImage(name + ".Artwork", artworkX, artworkY,
+                artworkSize, launcherStyle ? 96f : height);
             artwork.FittingMode = FittingModeType.ScaleToFill;
+            if (launcherStyle)
+            {
+                artwork.CornerRadius = new Vector4(22f, 22f, 22f, 22f);
+                artwork.CornerRadiusPolicy = VisualTransformPolicyType.Absolute;
+            }
             Add(Root, artwork);
-            ((View)Root).Hide();
+            rootView.Hide();
+            appliedRootVisible = false;
         }
 
         internal void Update(
@@ -714,25 +807,52 @@ public sealed class FrameRendererSurface : IDisposable
         {
             if (!available)
             {
-                artwork.ResourceUrl = String.Empty;
-                artwork.Hide();
-                ((View)Root).Hide();
+                if (appliedRootVisible == false) return;
+                SetResourceUrl(artwork, String.Empty);
+                SetVisibilityIfChanged(artwork, false,
+                    ref appliedArtworkVisible);
+                SetVisibilityIfChanged((View)Root, false,
+                    ref appliedRootVisible);
                 return;
             }
 
             string path = presentation?.ArtworkPath;
             if (String.IsNullOrWhiteSpace(path)) path = fallbackArtworkPath;
-            if (String.IsNullOrWhiteSpace(path))
+            if (String.IsNullOrWhiteSpace(path)) path = String.Empty;
+            SetResourceUrl(artwork, path);
+            SetVisibilityIfChanged(artwork, path.Length != 0,
+                ref appliedArtworkVisible);
+            SetVisibilityIfChanged((View)Root, true, ref appliedRootVisible);
+        }
+    }
+
+    private sealed class CachedTextLabel
+    {
+        internal readonly TextBox View;
+        private string appliedText;
+        private bool appliedVisible;
+
+        internal CachedTextLabel(TextBox view, string text, bool visible)
+        {
+            View = view;
+            appliedText = text ?? String.Empty;
+            appliedVisible = visible;
+        }
+
+        internal void Update(string text)
+        {
+            string value = text ?? String.Empty;
+            if (!String.Equals(appliedText, value, StringComparison.Ordinal))
             {
-                artwork.ResourceUrl = String.Empty;
-                artwork.Hide();
+                View.Text = value;
+                appliedText = value;
             }
-            else
-            {
-                artwork.ResourceUrl = path;
-                artwork.Show();
-            }
-            ((View)Root).Show();
+
+            bool visible = !String.IsNullOrWhiteSpace(value);
+            if (appliedVisible == visible) return;
+            if (visible) View.Show();
+            else View.Hide();
+            appliedVisible = visible;
         }
     }
 
@@ -746,6 +866,8 @@ public sealed class FrameRendererSurface : IDisposable
     public const string ThemeControlId = "Theme";
     private const int GalleryNativeAppCapacity = 5;
     private const int CinemaNativeAppCapacity = 9;
+    private const int LauncherNativeAppCapacity = 9;
+    private const int MaximumNativeAppCapacity = 9;
     private const int ContinueWatchingCapacity = 5;
     private static readonly Color Ivory =
         new Color(0.965f, 0.918f, 0.859f, 1f);
@@ -753,6 +875,14 @@ public sealed class FrameRendererSurface : IDisposable
         new Color(0.847f, 0.812f, 0.765f, 1f);
     private static readonly Color Bronze =
         new Color(0.780f, 0.545f, 0.337f, 1f);
+    private static readonly Color PaperInk =
+        new Color(0.071f, 0.149f, 0.176f, 1f);
+    private static readonly Color PaperSecondary =
+        new Color(0.380f, 0.455f, 0.478f, 1f);
+    private static readonly Color PaperTeal =
+        new Color(0.086f, 0.533f, 0.475f, 1f);
+    private static readonly Color PaperBlue =
+        new Color(0.086f, 0.498f, 0.855f, 1f);
 
     public event Action<string> Selected;
     public event Action LiveTvRequested;
@@ -768,10 +898,13 @@ public sealed class FrameRendererSurface : IDisposable
     private Layout root;
     private Layout gallery;
     private Layout cinema;
+    private Layout launcher;
     private Layout galleryAppsRail;
     private Layout galleryContinueRail;
     private Layout cinemaAppsRail;
     private Layout cinemaContinueRail;
+    private Layout launcherAppsRail;
+    private Layout launcherContinueRail;
     private View focusOverlay;
     private View focusInnerOverlay;
     private View selectionOverlay;
@@ -783,19 +916,36 @@ public sealed class FrameRendererSurface : IDisposable
     private TextBox cinemaHeroPlayMark;
     private TextBox cinemaHeroResume;
     private View cinemaHeroProgressFill;
+    private string appliedCinemaHeroEyebrow;
+    private string appliedCinemaHeroTitle;
+    private string appliedCinemaHeroSubtitle;
+    private string appliedCinemaHeroResume;
+    private float? appliedCinemaHeroProgressWidth;
+    private bool? appliedCinemaHeroFallbackVisible;
+    private bool? appliedCinemaHeroVisible;
     private readonly List<FocusItem> galleryItems = new List<FocusItem>();
     private readonly List<FocusItem> cinemaItems = new List<FocusItem>();
+    private readonly List<FocusItem> launcherItems = new List<FocusItem>();
     private readonly List<FocusItem> galleryAppItems = new List<FocusItem>();
     private readonly List<AppCard> galleryAppCards = new List<AppCard>();
-    private readonly List<TextBox> galleryAppLabels = new List<TextBox>();
+    private readonly List<CachedTextLabel> galleryAppLabels =
+        new List<CachedTextLabel>();
     private readonly List<FocusItem> galleryContinueItems = new List<FocusItem>();
     private readonly List<ContinueWatchingCard> galleryContinueCards =
         new List<ContinueWatchingCard>();
     private readonly List<FocusItem> cinemaAppItems = new List<FocusItem>();
     private readonly List<AppCard> cinemaAppCards = new List<AppCard>();
-    private readonly List<TextBox> cinemaAppLabels = new List<TextBox>();
+    private readonly List<CachedTextLabel> cinemaAppLabels =
+        new List<CachedTextLabel>();
     private readonly List<FocusItem> cinemaContinueItems = new List<FocusItem>();
     private readonly List<ContinueWatchingCard> cinemaContinueCards =
+        new List<ContinueWatchingCard>();
+    private readonly List<FocusItem> launcherAppItems = new List<FocusItem>();
+    private readonly List<AppCard> launcherAppCards = new List<AppCard>();
+    private readonly List<CachedTextLabel> launcherAppLabels =
+        new List<CachedTextLabel>();
+    private readonly List<FocusItem> launcherContinueItems = new List<FocusItem>();
+    private readonly List<ContinueWatchingCard> launcherContinueCards =
         new List<ContinueWatchingCard>();
     private readonly List<NativeActionBinding> nativeAppActionBindings =
         new List<NativeActionBinding>();
@@ -810,13 +960,15 @@ public sealed class FrameRendererSurface : IDisposable
     private MultiViewModel latestVm;
     private ScaffoldTheme currentTheme;
     private int heroSourceOrdinal = -1;
+    private string launcherReturnAppId = "Live TV";
+    private bool focusGraphInitialized;
     private bool shown;
     private bool disposed;
 
     private FrameRendererSurface(Layout host, MultiViewModel vm)
     {
         latestVm = vm;
-        for (int i = 0; i < CinemaNativeAppCapacity; i++)
+        for (int i = 0; i < MaximumNativeAppCapacity; i++)
             nativeAppActionBindings.Add(new NativeActionBinding());
         for (int i = 0; i < ContinueWatchingCapacity; i++)
             nativeContinueActionBindings.Add(new NativeActionBinding());
@@ -839,8 +991,13 @@ public sealed class FrameRendererSurface : IDisposable
         ((Container)root).Add(focusOverlay);
         ((Container)root).Add(focusInnerOverlay);
         ((Container)host).Add((View)(object)root);
-        SetTheme(initialTheme, persist: false);
-        ((View)root).RaiseToTop();
+        SetThemeViewsVisible(gallery, galleryAppsRail, galleryContinueRail,
+            initialTheme == ScaffoldTheme.Gallery);
+        SetThemeViewsVisible(cinema, cinemaAppsRail, cinemaContinueRail,
+            initialTheme == ScaffoldTheme.Cinema);
+        SetThemeViewsVisible(launcher, launcherAppsRail, launcherContinueRail,
+            initialTheme == ScaffoldTheme.Launcher);
+        UpdateFocusColors();
     }
 
     public static FrameRendererSurface Attach(Layout host, MultiViewModel vm)
@@ -851,21 +1008,20 @@ public sealed class FrameRendererSurface : IDisposable
 
     public void RefreshNativeContent(MultiViewModel vm)
     {
-        RefreshNativeContent(vm, restoreFocus: true, updateSelectionOverlay: true);
+        RefreshNativeContent(vm, restoreFocus: true,
+            updateSelectionOverlay: true, rebuildFocusGraph: true);
     }
 
     private void RefreshNativeContent(MultiViewModel vm, bool restoreFocus,
-        bool updateSelectionOverlay)
+        bool updateSelectionOverlay, bool rebuildFocusGraph)
     {
         if (disposed || vm == null || !CurrentThemeIsBuilt() ||
-            nativeAppActionBindings.Count != CinemaNativeAppCapacity ||
+            nativeAppActionBindings.Count != MaximumNativeAppCapacity ||
             nativeContinueActionBindings.Count != ContinueWatchingCapacity)
             return;
         latestVm = vm;
 
-        int activeNativeAppCapacity = currentTheme == ScaffoldTheme.Cinema
-            ? CinemaNativeAppCapacity
-            : GalleryNativeAppCapacity;
+        int activeNativeAppCapacity = NativeAppCapacityFor(currentTheme);
         NativeLauncherSnapshot launcher = NativeAppTraversal.ExtractLauncher(
             vm, activeNativeAppCapacity);
         Tile liveTv = launcher.LiveTv;
@@ -958,7 +1114,7 @@ public sealed class FrameRendererSurface : IDisposable
             continuePresentations[i] = null;
         }
 
-        RebuildActiveItems();
+        if (rebuildFocusGraph) RebuildActiveItems();
         int nextHero = FirstAvailableContinueOrdinal();
         if (currentTheme == ScaffoldTheme.Cinema &&
             heroSourceOrdinal >= 0 && heroSourceOrdinal < cinemaContinueItems.Count &&
@@ -992,16 +1148,22 @@ public sealed class FrameRendererSurface : IDisposable
         if (latestVm == null || !EnsureThemeBuilt(theme)) return false;
 
         ScaffoldTheme previousTheme = currentTheme;
+        bool refreshCompleted = false;
         try
         {
             currentTheme = theme;
+            // SetTheme builds the destination graph after this refresh. Keep
+            // the current graph intact until that synchronous handoff.
             RefreshNativeContent(latestVm, restoreFocus: false,
-                updateSelectionOverlay: false);
+                updateSelectionOverlay: false, rebuildFocusGraph: false);
+            refreshCompleted = true;
         }
         finally
         {
             currentTheme = previousTheme;
-            if (!disposed && CurrentThemeIsBuilt()) RebuildActiveItems();
+            if (!refreshCompleted && theme == previousTheme && !disposed &&
+                CurrentThemeIsBuilt())
+                RebuildActiveItems();
         }
         return true;
     }
@@ -1011,22 +1173,13 @@ public sealed class FrameRendererSurface : IDisposable
         if (disposed || root == null || !EnsureThemeBuilt(theme)) return;
 
         currentTheme = theme;
-        bool cinemaSelected = theme == ScaffoldTheme.Cinema;
-        if (cinemaSelected)
-        {
-            SetThemeViewsVisible(gallery, galleryAppsRail, galleryContinueRail,
-                false);
-            SetThemeViewsVisible(cinema, cinemaAppsRail, cinemaContinueRail,
-                true);
-        }
-        else
-        {
-            SetThemeViewsVisible(cinema, cinemaAppsRail, cinemaContinueRail,
-                false);
-            SetThemeViewsVisible(gallery, galleryAppsRail, galleryContinueRail,
-                true);
-        }
-        if (!cinemaSelected) selectionOverlay?.Hide();
+        SetThemeViewsVisible(gallery, galleryAppsRail, galleryContinueRail,
+            theme == ScaffoldTheme.Gallery);
+        SetThemeViewsVisible(cinema, cinemaAppsRail, cinemaContinueRail,
+            theme == ScaffoldTheme.Cinema);
+        SetThemeViewsVisible(launcher, launcherAppsRail, launcherContinueRail,
+            theme == ScaffoldTheme.Launcher);
+        if (theme != ScaffoldTheme.Cinema) selectionOverlay?.Hide();
         RebuildActiveItems();
         if (persist) WriteThemeSettingPreservingMetadata(theme);
         UpdateFocusColors();
@@ -1041,21 +1194,35 @@ public sealed class FrameRendererSurface : IDisposable
 
     private bool ThemeIsBuilt(ScaffoldTheme theme)
     {
-        if (theme == ScaffoldTheme.Cinema)
-            return cinema != null && cinemaAppsRail != null &&
-                cinemaContinueRail != null && cinemaItems.Count == 1 &&
-                cinemaAppItems.Count == CinemaNativeAppCapacity + 1 &&
-                cinemaAppCards.Count == CinemaNativeAppCapacity + 1 &&
-                cinemaAppLabels.Count == CinemaNativeAppCapacity + 1 &&
-                cinemaContinueItems.Count == ContinueWatchingCapacity &&
-                cinemaContinueCards.Count == ContinueWatchingCapacity;
-        return gallery != null && galleryAppsRail != null &&
-            galleryContinueRail != null && galleryItems.Count == 1 &&
-            galleryAppItems.Count == GalleryNativeAppCapacity + 1 &&
-            galleryAppCards.Count == GalleryNativeAppCapacity + 1 &&
-            galleryAppLabels.Count == GalleryNativeAppCapacity + 1 &&
-            galleryContinueItems.Count == 3 &&
-            galleryContinueCards.Count == 3;
+        switch (theme)
+        {
+            case ScaffoldTheme.Gallery:
+                return gallery != null && galleryAppsRail != null &&
+                    galleryContinueRail != null && galleryItems.Count == 3 &&
+                    galleryAppItems.Count == GalleryNativeAppCapacity + 1 &&
+                    galleryAppCards.Count == GalleryNativeAppCapacity + 1 &&
+                    galleryAppLabels.Count == GalleryNativeAppCapacity + 1 &&
+                    galleryContinueItems.Count == 3 &&
+                    galleryContinueCards.Count == 3;
+            case ScaffoldTheme.Cinema:
+                return cinema != null && cinemaAppsRail != null &&
+                    cinemaContinueRail != null && cinemaItems.Count == 3 &&
+                    cinemaAppItems.Count == CinemaNativeAppCapacity + 1 &&
+                    cinemaAppCards.Count == CinemaNativeAppCapacity + 1 &&
+                    cinemaAppLabels.Count == CinemaNativeAppCapacity + 1 &&
+                    cinemaContinueItems.Count == ContinueWatchingCapacity &&
+                    cinemaContinueCards.Count == ContinueWatchingCapacity;
+            case ScaffoldTheme.Launcher:
+                return launcher != null && launcherAppsRail != null &&
+                    launcherContinueRail != null && launcherItems.Count == 3 &&
+                    launcherAppItems.Count == LauncherNativeAppCapacity + 1 &&
+                    launcherAppCards.Count == LauncherNativeAppCapacity + 1 &&
+                    launcherAppLabels.Count == LauncherNativeAppCapacity + 1 &&
+                    launcherContinueItems.Count == ContinueWatchingCapacity &&
+                    launcherContinueCards.Count == ContinueWatchingCapacity;
+            default:
+                return false;
+        }
     }
 
     private bool EnsureThemeBuilt(ScaffoldTheme theme)
@@ -1067,27 +1234,34 @@ public sealed class FrameRendererSurface : IDisposable
         Layout scaffold;
         Layout continueRail;
         Layout appsRail;
-        if (theme == ScaffoldTheme.Cinema)
+        switch (theme)
         {
-            if (cinema != null || cinemaContinueRail != null || cinemaAppsRail != null)
+            case ScaffoldTheme.Gallery:
+                scaffold = BuildGallery();
+                continueRail = BuildGalleryContinueWatchingRail();
+                appsRail = BuildGalleryAppsRail();
+                gallery = scaffold;
+                galleryContinueRail = continueRail;
+                galleryAppsRail = appsRail;
+                break;
+            case ScaffoldTheme.Cinema:
+                scaffold = BuildCinema();
+                continueRail = BuildCinemaContinueWatchingRail();
+                appsRail = BuildCinemaAppsRail();
+                cinema = scaffold;
+                cinemaContinueRail = continueRail;
+                cinemaAppsRail = appsRail;
+                break;
+            case ScaffoldTheme.Launcher:
+                scaffold = BuildLauncher();
+                continueRail = BuildLauncherContinueWatchingRail();
+                appsRail = BuildLauncherAppsRail();
+                launcher = scaffold;
+                launcherContinueRail = continueRail;
+                launcherAppsRail = appsRail;
+                break;
+            default:
                 return false;
-            scaffold = BuildCinema();
-            continueRail = BuildCinemaContinueWatchingRail();
-            appsRail = BuildCinemaAppsRail();
-            cinema = scaffold;
-            cinemaContinueRail = continueRail;
-            cinemaAppsRail = appsRail;
-        }
-        else
-        {
-            if (gallery != null || galleryContinueRail != null || galleryAppsRail != null)
-                return false;
-            scaffold = BuildGallery();
-            continueRail = BuildGalleryContinueWatchingRail();
-            appsRail = BuildGalleryAppsRail();
-            gallery = scaffold;
-            galleryContinueRail = continueRail;
-            galleryAppsRail = appsRail;
         }
 
         ((View)scaffold).Hide();
@@ -1102,18 +1276,33 @@ public sealed class FrameRendererSurface : IDisposable
 
     private bool ThemeBuildStarted(ScaffoldTheme theme)
     {
-        if (theme == ScaffoldTheme.Cinema)
-            return cinema != null || cinemaAppsRail != null ||
-                cinemaContinueRail != null || cinemaItems.Count != 0 ||
-                cinemaAppItems.Count != 0 || cinemaAppCards.Count != 0 ||
-                cinemaAppLabels.Count != 0 || cinemaContinueItems.Count != 0 ||
-                cinemaContinueCards.Count != 0 ||
-                cinemaHeroFallbackImage != null || cinemaHeroImage != null;
-        return gallery != null || galleryAppsRail != null ||
-            galleryContinueRail != null || galleryItems.Count != 0 ||
-            galleryAppItems.Count != 0 || galleryAppCards.Count != 0 ||
-            galleryAppLabels.Count != 0 || galleryContinueItems.Count != 0 ||
-            galleryContinueCards.Count != 0;
+        switch (theme)
+        {
+            case ScaffoldTheme.Gallery:
+                return gallery != null || galleryAppsRail != null ||
+                    galleryContinueRail != null || galleryItems.Count != 0 ||
+                    galleryAppItems.Count != 0 || galleryAppCards.Count != 0 ||
+                    galleryAppLabels.Count != 0 ||
+                    galleryContinueItems.Count != 0 ||
+                    galleryContinueCards.Count != 0;
+            case ScaffoldTheme.Cinema:
+                return cinema != null || cinemaAppsRail != null ||
+                    cinemaContinueRail != null || cinemaItems.Count != 0 ||
+                    cinemaAppItems.Count != 0 || cinemaAppCards.Count != 0 ||
+                    cinemaAppLabels.Count != 0 ||
+                    cinemaContinueItems.Count != 0 ||
+                    cinemaContinueCards.Count != 0 ||
+                    cinemaHeroFallbackImage != null || cinemaHeroImage != null;
+            case ScaffoldTheme.Launcher:
+                return launcher != null || launcherAppsRail != null ||
+                    launcherContinueRail != null || launcherItems.Count != 0 ||
+                    launcherAppItems.Count != 0 || launcherAppCards.Count != 0 ||
+                    launcherAppLabels.Count != 0 ||
+                    launcherContinueItems.Count != 0 ||
+                    launcherContinueCards.Count != 0;
+            default:
+                return true;
+        }
     }
 
     private static void SetThemeViewsVisible(Layout scaffold, Layout appsRail,
@@ -1160,6 +1349,7 @@ public sealed class FrameRendererSurface : IDisposable
 
     public bool TakeFocus()
     {
+        EnsureFocusGraphInitialized();
         if (currentTheme == ScaffoldTheme.Cinema)
         {
             int ordinal = FirstAvailableContinueOrdinal();
@@ -1200,10 +1390,13 @@ public sealed class FrameRendererSurface : IDisposable
         shown = false;
         DetachInputHandlers(galleryItems);
         DetachInputHandlers(cinemaItems);
+        DetachInputHandlers(launcherItems);
         DetachInputHandlers(galleryContinueItems);
         DetachInputHandlers(galleryAppItems);
         DetachInputHandlers(cinemaContinueItems);
         DetachInputHandlers(cinemaAppItems);
+        DetachInputHandlers(launcherContinueItems);
+        DetachInputHandlers(launcherAppItems);
         foreach (NativeActionBinding binding in nativeAppActionBindings)
             binding.Dispose();
         foreach (NativeActionBinding binding in nativeContinueActionBindings)
@@ -1218,10 +1411,13 @@ public sealed class FrameRendererSurface : IDisposable
         root = null;
         gallery = null;
         cinema = null;
+        launcher = null;
         galleryAppsRail = null;
         galleryContinueRail = null;
         cinemaAppsRail = null;
         cinemaContinueRail = null;
+        launcherAppsRail = null;
+        launcherContinueRail = null;
         focusOverlay = null;
         focusInnerOverlay = null;
         selectionOverlay = null;
@@ -1235,9 +1431,11 @@ public sealed class FrameRendererSurface : IDisposable
         cinemaHeroProgressFill = null;
         latestVm = null;
         NativeLiveTvSelectionBound = false;
+        focusGraphInitialized = false;
         activeItems.Clear();
         galleryItems.Clear();
         cinemaItems.Clear();
+        launcherItems.Clear();
         galleryContinueItems.Clear();
         galleryContinueCards.Clear();
         galleryAppItems.Clear();
@@ -1248,6 +1446,11 @@ public sealed class FrameRendererSurface : IDisposable
         cinemaAppItems.Clear();
         cinemaAppCards.Clear();
         cinemaAppLabels.Clear();
+        launcherContinueItems.Clear();
+        launcherContinueCards.Clear();
+        launcherAppItems.Clear();
+        launcherAppCards.Clear();
+        launcherAppLabels.Clear();
         nativeAppActionBindings.Clear();
         nativeContinueActionBindings.Clear();
     }
@@ -1285,8 +1488,7 @@ public sealed class FrameRendererSurface : IDisposable
         Add(layout, Label("Continue Watching", 999f, 716f, 700f, 48f, 30));
         Add(layout, Plate("Gallery.DockDivider", 970f, 778f, 1f, 190f,
             0.70f, 0.75f, 0.75f, 0.34f, false));
-        AddThemeControl(layout, galleryItems, "Cinema",
-            1608f, 58f, 248f, 52f, 0);
+        AddThemeSelector(layout, galleryItems, ScaffoldTheme.Gallery);
         return layout;
     }
 
@@ -1296,35 +1498,29 @@ public sealed class FrameRendererSurface : IDisposable
         Add(layout, Plate("Cinema.Canvas", 112f, 0f, 1808f, 1080f,
             0.031f, 0.043f, 0.051f, 1f, false));
 
+        // Keep hero artwork inside a fixed 16:9 stage on the right. ShrinkToFit
+        // preserves source aspect ratio and the dark canvas absorbs letterbox
+        // space without stretching or cropping owner content.
+        const float heroX = 760f;
+        const float heroY = 0f;
+        const float heroWidth = 1160f;
+        const float heroHeight = 653f;
         cinemaHeroFallbackImage = DynamicImage("Cinema.HeroFallback",
-            112f, 0f, 1808f, 842f);
+            heroX, heroY, heroWidth, heroHeight);
         cinemaHeroFallbackImage.FittingMode = FittingModeType.ShrinkToFit;
         cinemaHeroFallbackImage.Hide();
         Add(layout, cinemaHeroFallbackImage);
 
         cinemaHeroImage = DynamicImage("Cinema.HeroArtwork",
-            112f, 0f, 1808f, 842f);
+            heroX, heroY, heroWidth, heroHeight);
+        cinemaHeroImage.FittingMode = FittingModeType.ShrinkToFit;
         cinemaHeroImage.Hide();
         Add(layout, cinemaHeroImage);
 
-        // Deterministic static plates approximate the concept's protected-text
-        // gradient without depending on a shader or a remote hero asset.
-        Add(layout, Plate("Cinema.LeftScrim.1", 112f, 0f, 488f, 842f,
-            0.031f, 0.043f, 0.051f, 0.94f, false));
-        Add(layout, Plate("Cinema.LeftScrim.2", 600f, 0f, 280f, 842f,
-            0.031f, 0.043f, 0.051f, 0.76f, false));
-        Add(layout, Plate("Cinema.LeftScrim.3", 880f, 0f, 281f, 842f,
-            0.031f, 0.043f, 0.051f, 0.38f, false));
-        Add(layout, Plate("Cinema.LeftScrim.4", 1161f, 0f, 361f, 842f,
-            0.031f, 0.043f, 0.051f, 0.10f, false));
-        Add(layout, Plate("Cinema.BottomScrim.1", 112f, 480f, 1808f, 120f,
-            0.063f, 0.090f, 0.102f, 0.10f, false));
-        Add(layout, Plate("Cinema.BottomScrim.2", 112f, 600f, 1808f, 80f,
-            0.063f, 0.090f, 0.102f, 0.26f, false));
-        Add(layout, Plate("Cinema.BottomScrim.3", 112f, 680f, 1808f, 80f,
-            0.063f, 0.090f, 0.102f, 0.52f, false));
-        Add(layout, Plate("Cinema.BottomScrim.4", 112f, 760f, 1808f, 82f,
-            0.063f, 0.090f, 0.102f, 0.84f, false));
+        // One even wash avoids the visible seams created by stacked scrim
+        // bands while still calming bright artwork behind the filmstrip.
+        Add(layout, Plate("Cinema.HeroWash", heroX, heroY,
+            heroWidth, heroHeight, 0.031f, 0.043f, 0.051f, 0.18f, false));
 
         cinemaHeroEyebrow = CinemaLabel("CONTINUE WATCHING",
             168f, 74f, 620f, 28f, 18, Bronze);
@@ -1346,8 +1542,32 @@ public sealed class FrameRendererSurface : IDisposable
             200f, 267f, 520f, 32f, 21, Ivory);
         Add(layout, cinemaHeroPlayMark);
         Add(layout, cinemaHeroResume);
-        AddThemeControl(layout, cinemaItems, "Gallery",
-            1608f, 58f, 248f, 52f, 0);
+        AddThemeSelector(layout, cinemaItems, ScaffoldTheme.Cinema);
+        return layout;
+    }
+
+    private Layout BuildLauncher()
+    {
+        Layout layout = NewLayout("Frame.PageSurface.Launcher",
+            0f, 0f, 1920f, 1080f);
+        Add(layout, Plate("Launcher.Canvas", 112f, 0f, 1808f, 1080f,
+            0.914f, 0.929f, 0.910f, 1f, false));
+        Add(layout, Plate("Launcher.HeaderAccent", 112f, 0f, 8f, 1080f,
+            0.086f, 0.533f, 0.475f, 0.90f, false));
+
+        Add(layout, CinemaLabel("DIRECT ACCESS", 168f, 42f, 360f, 24f,
+            14, PaperTeal));
+        Add(layout, CinemaLabel("Home", 168f, 64f, 420f, 52f,
+            38, PaperInk));
+        Add(layout, CinemaLabel("Your apps", 168f, 132f, 420f, 38f,
+            25, PaperInk));
+        Add(layout, CinemaLabel("10 slots · no scrolling",
+            1480f, 136f, 368f, 30f, 15, PaperSecondary, centered: true));
+        Add(layout, CinemaLabel("Continue Watching", 168f, 382f,
+            520f, 38f, 25, PaperInk));
+        Add(layout, CinemaLabel("Play from where you left off",
+            1450f, 386f, 398f, 30f, 15, PaperSecondary, centered: true));
+        AddThemeSelector(layout, launcherItems, ScaffoldTheme.Launcher);
         return layout;
     }
 
@@ -1378,11 +1598,13 @@ public sealed class FrameRendererSurface : IDisposable
         for (int i = 0; i < GalleryNativeAppCapacity + 1; i++)
         {
             float x = 168f + i * 132f;
-            TextBox label = Label(i == 0 ? "Live TV" : String.Empty,
+            string initialText = i == 0 ? "Live TV" : String.Empty;
+            TextBox label = Label(initialText,
                 x - 16f, 907f, 144f, 42f, 20, centered: true);
             label.Name = "GalleryAppsRail.Label." + (i + 1);
-            galleryAppLabels.Add(label);
             if (i > 0) label.Hide();
+            galleryAppLabels.Add(new CachedTextLabel(
+                label, initialText, visible: i == 0));
             Add(rail, label);
         }
         return rail;
@@ -1440,11 +1662,13 @@ public sealed class FrameRendererSurface : IDisposable
         for (int i = 0; i < CinemaNativeAppCapacity + 1; i++)
         {
             float x = 168f + i * 134f;
-            TextBox label = CinemaLabel(i == 0 ? "Live TV" : String.Empty,
+            string initialText = i == 0 ? "Live TV" : String.Empty;
+            TextBox label = CinemaLabel(initialText,
                 x, 1008f, 112f, 28f, 18, SecondaryIvory, centered: true);
             label.Name = "CinemaAppsRail.Label." + (i + 1);
-            cinemaAppLabels.Add(label);
             if (i > 0) label.Hide();
+            cinemaAppLabels.Add(new CachedTextLabel(
+                label, initialText, visible: i == 0));
             Add(rail, label);
         }
         return rail;
@@ -1469,6 +1693,73 @@ public sealed class FrameRendererSurface : IDisposable
         return rail;
     }
 
+    private Layout BuildLauncherAppsRail()
+    {
+        Layout rail = NewLayout("Frame.PageSurface.LauncherAppsRail",
+            0f, 0f, 1920f, 1080f);
+        const float firstX = 168f;
+        const float step = 168f;
+        const float y = 176f;
+        const float cardWidth = 151f;
+        const float cardHeight = 166f;
+
+        var liveTv = new AppCard("LauncherAppsRail.LiveTV",
+            firstX, y, cardWidth, cardHeight, 22f, launcherStyle: true);
+        Add(rail, (View)(object)liveTv.Root);
+        launcherAppCards.Add(liveTv);
+        RegisterFocusItem(launcherAppItems, (View)(object)liveTv.Root, "Live TV",
+            firstX, y, cardWidth, cardHeight, true, false, true, 0);
+
+        for (int i = 0; i < LauncherNativeAppCapacity; i++)
+        {
+            int logicalSlot = i + 1;
+            float x = firstX + logicalSlot * step;
+            var card = new AppCard("LauncherAppsRail.Card." +
+                (logicalSlot + 1), x, y, cardWidth, cardHeight, 22f,
+                launcherStyle: true);
+            Add(rail, (View)(object)card.Root);
+            launcherAppCards.Add(card);
+            RegisterFocusItem(launcherAppItems, (View)(object)card.Root,
+                "App " + (logicalSlot + 1), x, y, cardWidth, cardHeight,
+                true, false, false, logicalSlot);
+        }
+
+        for (int i = 0; i < LauncherNativeAppCapacity + 1; i++)
+        {
+            float x = firstX + i * step;
+            string initialText = i == 0 ? "Live TV" : String.Empty;
+            TextBox label = CinemaLabel(initialText,
+                x + 6f, 296f, cardWidth - 12f, 38f, 16, PaperInk,
+                centered: true);
+            label.Name = "LauncherAppsRail.Label." + (i + 1);
+            if (i > 0) label.Hide();
+            launcherAppLabels.Add(new CachedTextLabel(
+                label, initialText, visible: i == 0));
+            Add(rail, label);
+        }
+        return rail;
+    }
+
+    private Layout BuildLauncherContinueWatchingRail()
+    {
+        Layout rail = NewLayout("Frame.PageSurface.LauncherContinueWatchingRail",
+            0f, 0f, 1920f, 1080f);
+        for (int i = 0; i < ContinueWatchingCapacity; i++)
+        {
+            float y = 430f + i * 113f;
+            var card = new ContinueWatchingCard(
+                "LauncherContinueWatching.Card." + (i + 1),
+                168f, y, 1680f, 104f, 16f,
+                cinemaStyle: false, launcherStyle: true);
+            Add(rail, (View)(object)card.Root);
+            launcherContinueCards.Add(card);
+            RegisterFocusItem(launcherContinueItems, (View)(object)card.Root,
+                "Continue Watching " + (i + 1), 168f, y, 1680f, 104f,
+                false, true, false, i);
+        }
+        return rail;
+    }
+
     private void AddFeatureCard(Layout parent, List<FocusItem> list, string title, float x, float y,
         float width, float height, float r, float g, float b, int ordinal)
     {
@@ -1480,16 +1771,64 @@ public sealed class FrameRendererSurface : IDisposable
             string.Equals(title, "Live TV", StringComparison.Ordinal), ordinal);
     }
 
-    private void AddThemeControl(Layout parent, List<FocusItem> list, string themeName,
-        float x, float y, float width, float height, int ordinal)
+    private void AddThemeSelector(Layout parent, List<FocusItem> list,
+        ScaffoldTheme selectedTheme)
     {
-        View control = Plate("Theme." + themeName, x, y, width, height,
-            0.16f, 0.19f, 0.22f, 0.94f, true);
-        Add(parent, control);
-        Add(parent, Label("Switch to " + themeName, x + 18f, y + 8f,
-            width - 36f, height - 12f, 18, centered: true));
-        RegisterFocusItem(list, control, ThemeControlId, x, y, width, height,
-            false, false, false, ordinal);
+        const float selectorX = 850f;
+        const float selectorY = 36f;
+        const float buttonWidth = 108f;
+        const float buttonHeight = 42f;
+        const float gap = 3f;
+        const float padding = 3f;
+        bool light = selectedTheme == ScaffoldTheme.Launcher;
+
+        View shell = Plate("Theme.Selector", selectorX - padding,
+            selectorY - padding, buttonWidth * 3f + gap * 2f + padding * 2f,
+            buttonHeight + padding * 2f,
+            light ? 0.925f : 0.020f,
+            light ? 0.941f : 0.047f,
+            light ? 0.918f : 0.059f,
+            light ? 0.90f : 0.82f, false);
+        shell.CornerRadius = new Vector4(24f, 24f, 24f, 24f);
+        shell.CornerRadiusPolicy = VisualTransformPolicyType.Absolute;
+        Add(parent, shell);
+
+        ScaffoldTheme[] themes =
+        {
+            ScaffoldTheme.Gallery,
+            ScaffoldTheme.Cinema,
+            ScaffoldTheme.Launcher
+        };
+        for (int i = 0; i < themes.Length; i++)
+        {
+            ScaffoldTheme option = themes[i];
+            bool selected = option == selectedTheme;
+            float x = selectorX + i * (buttonWidth + gap);
+            View control = Plate("Theme." + option, x, selectorY,
+                buttonWidth, buttonHeight,
+                selected
+                    ? (light ? 0.071f : 0.933f)
+                    : (light ? 0.925f : 0.055f),
+                selected
+                    ? (light ? 0.196f : 0.953f)
+                    : (light ? 0.941f : 0.075f),
+                selected
+                    ? (light ? 0.231f : 0.941f)
+                    : (light ? 0.918f : 0.086f),
+                selected ? 1f : 0.76f, true);
+            control.CornerRadius = new Vector4(21f, 21f, 21f, 21f);
+            control.CornerRadiusPolicy = VisualTransformPolicyType.Absolute;
+            Add(parent, control);
+
+            Color labelColor = selected
+                ? (light ? new Color(0.961f, 0.969f, 0.949f, 1f) : PaperInk)
+                : (light ? PaperSecondary : SecondaryIvory);
+            Add(parent, CinemaLabel(option.ToString(), x + 5f,
+                selectorY + 5f, buttonWidth - 10f, buttonHeight - 10f,
+                15, labelColor, centered: true));
+            RegisterFocusItem(list, control, ThemeId(option), x, selectorY,
+                buttonWidth, buttonHeight, false, false, false, i);
+        }
     }
 
     private static Layout NewLayout(string name, float x, float y, float width, float height)
@@ -1627,6 +1966,52 @@ public sealed class FrameRendererSurface : IDisposable
         ((Container)parent).Add(child);
     }
 
+    private static void SetTextIfChanged(
+        TextBox view,
+        string text,
+        ref string appliedText)
+    {
+        if (view == null) return;
+        string value = text ?? String.Empty;
+        if (String.Equals(appliedText, value, StringComparison.Ordinal)) return;
+        view.Text = value;
+        appliedText = value;
+    }
+
+    private static void SetResourceUrl(ImageView view, string path)
+    {
+        if (view == null) return;
+        // Native resources can be refreshed in place behind a stable local path,
+        // and a prior asynchronous load may have failed. Reassign on every native
+        // refresh so NUI gets another opportunity to reload the current bytes.
+        view.ResourceUrl = path ?? String.Empty;
+    }
+
+    private static void SetWidthIfChanged(
+        View view,
+        float width,
+        ref float? appliedWidth)
+    {
+        if (view == null || (appliedWidth.HasValue &&
+            appliedWidth.Value.Equals(width)))
+            return;
+        view.SizeWidth = width;
+        appliedWidth = width;
+    }
+
+    private static void SetVisibilityIfChanged(
+        View view,
+        bool visible,
+        ref bool? appliedVisible)
+    {
+        if (view == null || (appliedVisible.HasValue &&
+            appliedVisible.Value == visible))
+            return;
+        if (visible) view.Show();
+        else view.Hide();
+        appliedVisible = visible;
+    }
+
     private void RegisterFocusItem(List<FocusItem> list, View view, string id,
         float x, float y, float width, float height, bool isApp,
         bool isContinueWatching, bool isLiveTv, int ordinal)
@@ -1652,34 +2037,108 @@ public sealed class FrameRendererSurface : IDisposable
 
     private void RebuildActiveItems()
     {
+        focusGraphInitialized = false;
         activeItems.Clear();
-        List<FocusItem> featureItems = currentTheme == ScaffoldTheme.Cinema
-            ? cinemaItems
-            : galleryItems;
+        List<FocusItem> featureItems = ThemeItemsFor(currentTheme);
         activeItems.AddRange(featureItems.FindAll(item => item.Available));
         activeItems.AddRange(ActiveAppItems.FindAll(item => item.Available));
         activeItems.AddRange(ActiveContinueItems.FindAll(item => item.Available));
         ConfigureExplicitFocusGraph();
+        focusGraphInitialized = true;
     }
 
-    private List<FocusItem> ActiveAppItems =>
-        currentTheme == ScaffoldTheme.Cinema ? cinemaAppItems : galleryAppItems;
+    private void EnsureFocusGraphInitialized()
+    {
+        if (!focusGraphInitialized) RebuildActiveItems();
+    }
 
-    private List<AppCard> ActiveAppCards =>
-        currentTheme == ScaffoldTheme.Cinema ? cinemaAppCards : galleryAppCards;
+    private List<FocusItem> ActiveAppItems => AppItemsFor(currentTheme);
 
-    private List<TextBox> ActiveAppLabels =>
-        currentTheme == ScaffoldTheme.Cinema ? cinemaAppLabels : galleryAppLabels;
+    private List<AppCard> ActiveAppCards => AppCardsFor(currentTheme);
 
-    private List<FocusItem> ActiveContinueItems =>
-        currentTheme == ScaffoldTheme.Cinema
-            ? cinemaContinueItems
-            : galleryContinueItems;
+    private List<CachedTextLabel> ActiveAppLabels => AppLabelsFor(currentTheme);
+
+    private List<FocusItem> ActiveContinueItems => ContinueItemsFor(currentTheme);
 
     private List<ContinueWatchingCard> ActiveContinueCards =>
-        currentTheme == ScaffoldTheme.Cinema
-            ? cinemaContinueCards
-            : galleryContinueCards;
+        ContinueCardsFor(currentTheme);
+
+    private List<FocusItem> ThemeItemsFor(ScaffoldTheme theme)
+    {
+        switch (theme)
+        {
+            case ScaffoldTheme.Gallery: return galleryItems;
+            case ScaffoldTheme.Cinema: return cinemaItems;
+            case ScaffoldTheme.Launcher: return launcherItems;
+            default: throw new ArgumentOutOfRangeException(nameof(theme));
+        }
+    }
+
+    private List<FocusItem> AppItemsFor(ScaffoldTheme theme)
+    {
+        switch (theme)
+        {
+            case ScaffoldTheme.Gallery: return galleryAppItems;
+            case ScaffoldTheme.Cinema: return cinemaAppItems;
+            case ScaffoldTheme.Launcher: return launcherAppItems;
+            default: throw new ArgumentOutOfRangeException(nameof(theme));
+        }
+    }
+
+    private List<AppCard> AppCardsFor(ScaffoldTheme theme)
+    {
+        switch (theme)
+        {
+            case ScaffoldTheme.Gallery: return galleryAppCards;
+            case ScaffoldTheme.Cinema: return cinemaAppCards;
+            case ScaffoldTheme.Launcher: return launcherAppCards;
+            default: throw new ArgumentOutOfRangeException(nameof(theme));
+        }
+    }
+
+    private List<CachedTextLabel> AppLabelsFor(ScaffoldTheme theme)
+    {
+        switch (theme)
+        {
+            case ScaffoldTheme.Gallery: return galleryAppLabels;
+            case ScaffoldTheme.Cinema: return cinemaAppLabels;
+            case ScaffoldTheme.Launcher: return launcherAppLabels;
+            default: throw new ArgumentOutOfRangeException(nameof(theme));
+        }
+    }
+
+    private List<FocusItem> ContinueItemsFor(ScaffoldTheme theme)
+    {
+        switch (theme)
+        {
+            case ScaffoldTheme.Gallery: return galleryContinueItems;
+            case ScaffoldTheme.Cinema: return cinemaContinueItems;
+            case ScaffoldTheme.Launcher: return launcherContinueItems;
+            default: throw new ArgumentOutOfRangeException(nameof(theme));
+        }
+    }
+
+    private List<ContinueWatchingCard> ContinueCardsFor(ScaffoldTheme theme)
+    {
+        switch (theme)
+        {
+            case ScaffoldTheme.Gallery: return galleryContinueCards;
+            case ScaffoldTheme.Cinema: return cinemaContinueCards;
+            case ScaffoldTheme.Launcher: return launcherContinueCards;
+            default: throw new ArgumentOutOfRangeException(nameof(theme));
+        }
+    }
+
+    private static int NativeAppCapacityFor(ScaffoldTheme theme)
+    {
+        switch (theme)
+        {
+            case ScaffoldTheme.Gallery: return GalleryNativeAppCapacity;
+            case ScaffoldTheme.Cinema: return CinemaNativeAppCapacity;
+            case ScaffoldTheme.Launcher: return LauncherNativeAppCapacity;
+            default: return 0;
+        }
+    }
 
     private bool FocusItemAt(int index)
     {
@@ -1773,7 +2232,9 @@ public sealed class FrameRendererSurface : IDisposable
         if (focusOverlay == null || focusInnerOverlay == null) return;
         if (currentTheme == ScaffoldTheme.Gallery)
         {
-            float galleryRadius = item.IsApp ? 24f : 18f;
+            float galleryRadius = item.IsApp
+                ? 24f
+                : (item.IsContinueWatching ? 18f : 21f);
             focusOverlay.PositionX = item.X - 5f;
             focusOverlay.PositionY = item.Y - 5f;
             focusOverlay.SizeWidth = item.Width + 10f;
@@ -1788,6 +2249,33 @@ public sealed class FrameRendererSurface : IDisposable
             focusInnerOverlay.CornerRadius = new Vector4(
                 galleryRadius - 2f, galleryRadius - 2f,
                 galleryRadius - 2f, galleryRadius - 2f);
+            focusOverlay.Show();
+            focusOverlay.RaiseToTop();
+            focusInnerOverlay.Show();
+            focusInnerOverlay.RaiseToTop();
+            return;
+        }
+        if (currentTheme == ScaffoldTheme.Launcher)
+        {
+            float launcherRadius = item.IsApp
+                ? 22f
+                : (item.IsContinueWatching ? 16f : 21f);
+            focusOverlay.PositionX = item.X - 3f;
+            focusOverlay.PositionY = item.Y - 3f;
+            focusOverlay.SizeWidth = item.Width + 6f;
+            focusOverlay.SizeHeight = item.Height + 6f;
+            focusOverlay.CornerRadius = new Vector4(
+                launcherRadius + 3f, launcherRadius + 3f,
+                launcherRadius + 3f, launcherRadius + 3f);
+            focusInnerOverlay.PositionX = item.X + 2f;
+            focusInnerOverlay.PositionY = item.Y + 2f;
+            focusInnerOverlay.SizeWidth = item.Width - 4f;
+            focusInnerOverlay.SizeHeight = item.Height - 4f;
+            focusInnerOverlay.CornerRadius = new Vector4(
+                Math.Max(0f, launcherRadius - 2f),
+                Math.Max(0f, launcherRadius - 2f),
+                Math.Max(0f, launcherRadius - 2f),
+                Math.Max(0f, launcherRadius - 2f));
             focusOverlay.Show();
             focusOverlay.RaiseToTop();
             focusInnerOverlay.Show();
@@ -1823,9 +2311,7 @@ public sealed class FrameRendererSurface : IDisposable
         switch (args.Key.KeyPressedName)
         {
             case "Left":
-                if (!FocusLinked(activeItems[index], "Left") &&
-                    (currentTheme != ScaffoldTheme.Cinema ||
-                     activeItems[index].IsLiveTv))
+                if (!FocusLinked(activeItems[index], "Left"))
                     StockNavigationRequested?.Invoke();
                 return true;
             case "Right":
@@ -1835,7 +2321,16 @@ public sealed class FrameRendererSurface : IDisposable
                 FocusLinked(activeItems[index], "Up");
                 return true;
             case "Down":
-                FocusLinked(activeItems[index], "Down");
+                FocusItem current = activeItems[index];
+                bool moved = FocusLinked(current, "Down");
+                if (moved && currentTheme == ScaffoldTheme.Launcher && current.IsApp)
+                {
+                    launcherReturnAppId = current.Id;
+                    FocusItem firstWatching = ActiveContinueItems.Find(
+                        item => item.Available);
+                    if (firstWatching != null)
+                        firstWatching.View.UpFocusableView = current.View;
+                }
                 return true;
             case "Return":
             case "KP_Enter":
@@ -1860,11 +2355,9 @@ public sealed class FrameRendererSurface : IDisposable
                 {
                     nativeContinueActionBindings[selected.Ordinal].Select();
                 }
-                else if (string.Equals(selected.Id, ThemeControlId, StringComparison.Ordinal))
+                else if (TryThemeFromId(selected.Id, out ScaffoldTheme selectedTheme))
                 {
-                    ApplyTheme(currentTheme == ScaffoldTheme.Gallery
-                        ? ScaffoldTheme.Cinema
-                        : ScaffoldTheme.Gallery);
+                    ApplyTheme(selectedTheme);
                 }
                 else if (string.Equals(selected.Id, "Art Mode", StringComparison.Ordinal) ||
                     string.Equals(selected.Id, "SmartThings", StringComparison.Ordinal))
@@ -1912,38 +2405,30 @@ public sealed class FrameRendererSurface : IDisposable
 
         List<FocusItem> apps = ActiveAppItems.FindAll(item => item.Available);
         List<FocusItem> watching = ActiveContinueItems.FindAll(item => item.Available);
-        List<FocusItem> features = (currentTheme == ScaffoldTheme.Cinema
-            ? cinemaItems
-            : galleryItems).FindAll(item => item.Available);
+        List<FocusItem> features = ThemeItemsFor(currentTheme)
+            .FindAll(item => item.Available);
         LinkHorizontal(apps);
-        LinkHorizontal(watching);
         LinkHorizontal(features);
+        if (currentTheme == ScaffoldTheme.Launcher) LinkVertical(watching);
+        else LinkHorizontal(watching);
 
         if (features.Count > 0)
         {
-            FocusItem theme = features[0];
-            List<FocusItem> upperTargets = watching.Count > 0 ? watching : apps;
-            FocusItem down = NearestByCenter(
-                upperTargets, theme.X + theme.Width / 2f);
-            if (down != null) theme.View.DownFocusableView = down.View;
-
+            List<FocusItem> selectorTargets = new List<FocusItem>();
             if (currentTheme == ScaffoldTheme.Gallery)
             {
-                foreach (FocusItem item in apps)
-                    item.View.UpFocusableView = theme.View;
-                foreach (FocusItem item in watching)
-                    item.View.UpFocusableView = theme.View;
+                selectorTargets.AddRange(apps);
+                selectorTargets.AddRange(watching);
+            }
+            else if (currentTheme == ScaffoldTheme.Cinema)
+            {
+                selectorTargets.AddRange(watching.Count > 0 ? watching : apps);
             }
             else
             {
-                foreach (FocusItem item in watching)
-                    item.View.UpFocusableView = theme.View;
-                if (watching.Count == 0)
-                {
-                    foreach (FocusItem item in apps)
-                        item.View.UpFocusableView = theme.View;
-                }
+                selectorTargets.AddRange(apps.Count > 0 ? apps : watching);
             }
+            LinkSelectorByCenter(features, selectorTargets);
         }
 
         if (currentTheme == ScaffoldTheme.Gallery)
@@ -1956,15 +2441,34 @@ public sealed class FrameRendererSurface : IDisposable
             return;
         }
 
-        foreach (FocusItem item in watching)
+        if (currentTheme == ScaffoldTheme.Cinema)
         {
-            FocusItem nearest = NearestByCenter(apps, item.X + item.Width / 2f);
-            if (nearest != null) item.View.DownFocusableView = nearest.View;
+            foreach (FocusItem item in watching)
+            {
+                FocusItem nearest = NearestByCenter(apps,
+                    item.X + item.Width / 2f);
+                if (nearest != null) item.View.DownFocusableView = nearest.View;
+            }
+            foreach (FocusItem item in apps)
+            {
+                FocusItem nearest = NearestByCenter(watching,
+                    item.X + item.Width / 2f);
+                if (nearest != null) item.View.UpFocusableView = nearest.View;
+            }
+            return;
         }
-        foreach (FocusItem item in apps)
+
+        if (watching.Count > 0)
         {
-            FocusItem nearest = NearestByCenter(watching, item.X + item.Width / 2f);
-            if (nearest != null) item.View.UpFocusableView = nearest.View;
+            foreach (FocusItem item in apps)
+                item.View.DownFocusableView = watching[0].View;
+            if (apps.Count > 0)
+            {
+                FocusItem returnTarget = apps.Find(item => String.Equals(
+                    item.Id, launcherReturnAppId, StringComparison.Ordinal)) ?? apps[0];
+                launcherReturnAppId = returnTarget.Id;
+                watching[0].View.UpFocusableView = returnTarget.View;
+            }
         }
     }
 
@@ -1976,6 +2480,36 @@ public sealed class FrameRendererSurface : IDisposable
             items[i].View.RightFocusableView = i + 1 < items.Count
                 ? items[i + 1].View
                 : null;
+        }
+    }
+
+    private static void LinkVertical(List<FocusItem> items)
+    {
+        for (int i = 0; i < items.Count; i++)
+        {
+            items[i].View.UpFocusableView = i > 0 ? items[i - 1].View : null;
+            items[i].View.DownFocusableView = i + 1 < items.Count
+                ? items[i + 1].View
+                : null;
+        }
+    }
+
+    private static void LinkSelectorByCenter(
+        List<FocusItem> selectors,
+        List<FocusItem> targets)
+    {
+        if (selectors.Count == 0 || targets.Count == 0) return;
+        foreach (FocusItem selector in selectors)
+        {
+            FocusItem target = NearestByCenter(targets,
+                selector.X + selector.Width / 2f);
+            if (target != null) selector.View.DownFocusableView = target.View;
+        }
+        foreach (FocusItem target in targets)
+        {
+            FocusItem selector = NearestByCenter(selectors,
+                target.X + target.Width / 2f);
+            if (selector != null) target.View.UpFocusableView = selector.View;
         }
     }
 
@@ -2002,21 +2536,18 @@ public sealed class FrameRendererSurface : IDisposable
         bool available)
     {
         FocusItem item = items.Find(candidate => candidate.Ordinal == ordinal);
-        if (item == null) return;
+        if (item == null || item.Available == available) return;
         item.Available = available;
         item.View.Focusable = available;
     }
 
     private static void UpdateAppLabel(
-        List<TextBox> labels,
+        List<CachedTextLabel> labels,
         int ordinal,
         string text)
     {
         if (ordinal < 0 || ordinal >= labels.Count) return;
-        TextBox label = labels[ordinal];
-        label.Text = text ?? String.Empty;
-        if (String.IsNullOrWhiteSpace(label.Text)) label.Hide();
-        else label.Show();
+        labels[ordinal].Update(text);
     }
 
     private int FirstAvailableContinueOrdinal()
@@ -2028,20 +2559,27 @@ public sealed class FrameRendererSurface : IDisposable
     private void UpdateFocusColors()
     {
         if (focusOverlay == null || focusInnerOverlay == null) return;
-        if (currentTheme == ScaffoldTheme.Cinema)
+        switch (currentTheme)
         {
-            focusOverlay.BorderlineWidth = 4f;
-            focusOverlay.BorderlineColor = Ivory;
-            focusInnerOverlay.BorderlineColor =
-                new Color(0.031f, 0.043f, 0.051f, 1f);
-        }
-        else
-        {
-            focusOverlay.BorderlineWidth = 5f;
-            focusOverlay.BorderlineColor =
-                new Color(0.373f, 0.871f, 0.910f, 1f);
-            focusInnerOverlay.BorderlineColor =
-                new Color(0.027f, 0.075f, 0.094f, 0.96f);
+            case ScaffoldTheme.Cinema:
+                focusOverlay.BorderlineWidth = 4f;
+                focusOverlay.BorderlineColor = Ivory;
+                focusInnerOverlay.BorderlineColor =
+                    new Color(0.031f, 0.043f, 0.051f, 1f);
+                break;
+            case ScaffoldTheme.Launcher:
+                focusOverlay.BorderlineWidth = 3f;
+                focusOverlay.BorderlineColor = PaperBlue;
+                focusInnerOverlay.BorderlineColor =
+                    new Color(1f, 1f, 1f, 0.92f);
+                break;
+            default:
+                focusOverlay.BorderlineWidth = 5f;
+                focusOverlay.BorderlineColor =
+                    new Color(0.373f, 0.871f, 0.910f, 1f);
+                focusInnerOverlay.BorderlineColor =
+                    new Color(0.027f, 0.075f, 0.094f, 0.96f);
+                break;
         }
     }
 
@@ -2062,23 +2600,27 @@ public sealed class FrameRendererSurface : IDisposable
 
         if (presentation == null)
         {
-            cinemaHeroEyebrow.Text = "CONTINUE WATCHING";
-            cinemaHeroTitle.Text = "Continue Watching";
-            cinemaHeroSubtitle.Text = "Choose a title below";
-            cinemaHeroResume.Text = hasSource
-                ? "Resume selected title"
-                : "Select a title to resume";
-            cinemaHeroProgressFill.SizeWidth = 0f;
+            SetTextIfChanged(cinemaHeroEyebrow, "CONTINUE WATCHING",
+                ref appliedCinemaHeroEyebrow);
+            SetTextIfChanged(cinemaHeroTitle, "Continue Watching",
+                ref appliedCinemaHeroTitle);
+            SetTextIfChanged(cinemaHeroSubtitle, "Choose a title below",
+                ref appliedCinemaHeroSubtitle);
+            SetTextIfChanged(cinemaHeroResume,
+                hasSource ? "Resume selected title" : "Select a title to resume",
+                ref appliedCinemaHeroResume);
+            SetWidthIfChanged(cinemaHeroProgressFill, 0f,
+                ref appliedCinemaHeroProgressWidth);
             UpdateCinemaHeroArtwork(null);
             if (updateSelectionOverlay)
                 ShowSelectionOverlay(hasSource ? cinemaContinueItems[ordinal] : null);
             return;
         }
 
-        cinemaHeroEyebrow.Text = String.IsNullOrWhiteSpace(presentation.AppName)
+        string eyebrowText = String.IsNullOrWhiteSpace(presentation.AppName)
             ? "CONTINUE WATCHING"
             : "CONTINUE WATCHING  •  " + presentation.AppName.ToUpperInvariant();
-        cinemaHeroTitle.Text = String.IsNullOrWhiteSpace(presentation.DisplayTitle)
+        string titleText = String.IsNullOrWhiteSpace(presentation.DisplayTitle)
             ? "Continue Watching"
             : presentation.DisplayTitle;
 
@@ -2087,14 +2629,24 @@ public sealed class FrameRendererSurface : IDisposable
             StringComparison.OrdinalIgnoreCase))
             context = String.Empty;
         if (String.IsNullOrWhiteSpace(context)) context = presentation.AppName;
-        cinemaHeroSubtitle.Text = String.IsNullOrWhiteSpace(context)
+        string subtitleText = String.IsNullOrWhiteSpace(context)
             ? "Ready to resume"
             : context;
 
-        cinemaHeroProgressFill.SizeWidth = 420f * presentation.ProgressFraction;
-        cinemaHeroResume.Text = presentation.DurationSeconds > 0
+        string resumeText = presentation.DurationSeconds > 0
             ? "Resume · " + FormatRemaining(presentation.RemainingSeconds) + " left"
             : "Resume";
+        SetTextIfChanged(cinemaHeroEyebrow, eyebrowText,
+            ref appliedCinemaHeroEyebrow);
+        SetTextIfChanged(cinemaHeroTitle, titleText,
+            ref appliedCinemaHeroTitle);
+        SetTextIfChanged(cinemaHeroSubtitle, subtitleText,
+            ref appliedCinemaHeroSubtitle);
+        SetTextIfChanged(cinemaHeroResume, resumeText,
+            ref appliedCinemaHeroResume);
+        SetWidthIfChanged(cinemaHeroProgressFill,
+            420f * presentation.ProgressFraction,
+            ref appliedCinemaHeroProgressWidth);
 
         UpdateCinemaHeroArtwork(presentation.ArtworkPath);
         if (updateSelectionOverlay)
@@ -2107,17 +2659,21 @@ public sealed class FrameRendererSurface : IDisposable
 
         if (String.IsNullOrWhiteSpace(nativeArtworkPath))
         {
-            cinemaHeroFallbackImage.ResourceUrl = GalleryArtworkPath;
-            cinemaHeroFallbackImage.Show();
-            cinemaHeroImage.ResourceUrl = String.Empty;
-            cinemaHeroImage.Hide();
+            SetResourceUrl(cinemaHeroFallbackImage, GalleryArtworkPath);
+            SetVisibilityIfChanged(cinemaHeroFallbackImage, true,
+                ref appliedCinemaHeroFallbackVisible);
+            SetResourceUrl(cinemaHeroImage, String.Empty);
+            SetVisibilityIfChanged(cinemaHeroImage, false,
+                ref appliedCinemaHeroVisible);
         }
         else
         {
-            cinemaHeroImage.ResourceUrl = nativeArtworkPath;
-            cinemaHeroImage.Show();
-            cinemaHeroFallbackImage.ResourceUrl = String.Empty;
-            cinemaHeroFallbackImage.Hide();
+            SetResourceUrl(cinemaHeroImage, nativeArtworkPath);
+            SetVisibilityIfChanged(cinemaHeroImage, true,
+                ref appliedCinemaHeroVisible);
+            SetResourceUrl(cinemaHeroFallbackImage, String.Empty);
+            SetVisibilityIfChanged(cinemaHeroFallbackImage, false,
+                ref appliedCinemaHeroFallbackVisible);
         }
     }
 
@@ -2156,6 +2712,33 @@ public sealed class FrameRendererSurface : IDisposable
             (BaseHandle)expected == (BaseHandle)actual;
     }
 
+    private static string ThemeId(ScaffoldTheme theme) =>
+        ThemeControlId + " " + theme;
+
+    private static bool TryThemeFromId(string id, out ScaffoldTheme theme)
+    {
+        if (String.Equals(id, ThemeId(ScaffoldTheme.Gallery),
+            StringComparison.Ordinal))
+        {
+            theme = ScaffoldTheme.Gallery;
+            return true;
+        }
+        if (String.Equals(id, ThemeId(ScaffoldTheme.Cinema),
+            StringComparison.Ordinal))
+        {
+            theme = ScaffoldTheme.Cinema;
+            return true;
+        }
+        if (String.Equals(id, ThemeId(ScaffoldTheme.Launcher),
+            StringComparison.Ordinal))
+        {
+            theme = ScaffoldTheme.Launcher;
+            return true;
+        }
+        theme = DefaultTheme;
+        return false;
+    }
+
     private static ScaffoldTheme ReadThemeSetting()
     {
         try
@@ -2169,6 +2752,8 @@ public sealed class FrameRendererSurface : IDisposable
                 return ScaffoldTheme.Cinema;
             if (string.Equals(value, "gallery", StringComparison.OrdinalIgnoreCase))
                 return ScaffoldTheme.Gallery;
+            if (string.Equals(value, "launcher", StringComparison.OrdinalIgnoreCase))
+                return ScaffoldTheme.Launcher;
         }
         catch
         {
@@ -2184,8 +2769,15 @@ public sealed class FrameRendererSurface : IDisposable
             if (!setting.Exists || setting.Length <= 0 || setting.Length > 128)
                 return false;
 
-            byte[] bytes = Encoding.UTF8.GetBytes(
-                theme == ScaffoldTheme.Cinema ? "cinema\n" : "gallery\n");
+            string value;
+            switch (theme)
+            {
+                case ScaffoldTheme.Gallery: value = "gallery\n"; break;
+                case ScaffoldTheme.Cinema: value = "cinema\n"; break;
+                case ScaffoldTheme.Launcher: value = "launcher\n"; break;
+                default: return false;
+            }
+            byte[] bytes = Encoding.UTF8.GetBytes(value);
             using (FileStream stream = new FileStream(
                 ThemeSettingPath, FileMode.Open, FileAccess.Write, FileShare.None))
             {

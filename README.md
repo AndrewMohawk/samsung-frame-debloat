@@ -2,7 +2,7 @@
 
 An experimental, dry-run-first installer for Samsung TVs with the same Tizen 9 and ARMv7 platform used by the Frame we tested. It verifies the television, uses the SDB filename-injection and signed-archive path to obtain root for the current boot, creates fresh per-TV mutual-TLS credentials, and applies the same advertising, analytics, TV Plus, Remote PC, and Home cleanup used on the research TV.
 
-**Private pre-release.** On the owned reference TV, this repository's installer migrated the recorded legacy Home overlay to the source-owned plugin and verified the resulting managed state. A real Gallery-to-Cinema switch was also verified on the TV. These same-boot results do not prove reboot or physical power-cycle persistence, a clean install on a second device, or compatibility with any other firmware.
+**Private pre-release.** The current three-theme plugin, SHA-256 `e1febec073c31faa71626ac75b2875a9ce83aea7edef337ebd9e274af422cbc2`, has been installed and attested in Cinema, cold-start benchmarked, and restored to its starting managed state on the owned `QN55LS03FAFXZA` running `T-PTMFAKUC-0090-1301.0`, within boot `034479c3-225b-4fa9-a8ce-e1ef4b8e6ad9`. One-pair live regression canaries also restored exact managed Gallery and Launcher after each temporary stock cycle. A private full-screen capture records the live Cinema renderer. Physical-remote selector navigation and native actions have not been demonstrated for this exact binary. Earlier same-boot action and Gallery-to-Cinema switch proof belongs to the prior two-theme plugin with SHA-256 `644231addf148e6a7bf503dcfbe59695dcaa598aedb1c89a21c09b2c046be6fe`. Neither result proves reboot or physical power-cycle persistence, a clean install on a second device, or compatibility with another firmware.
 
 ## Compatibility gate
 
@@ -27,7 +27,7 @@ The complete service and package change list is in [`frame_debloat/manifest.json
 - Masks the Remote PC service and D-Bus trigger for the current boot.
 - Supplies an owner-built native Home page plugin with source-owned NUI layouts, cards and focus handling.
 - Reuses Samsung's native page models and entity data for installed apps and Continue Watching.
-- Keeps apps visible in both the artwork-led `gallery` layout and the programme-led `cinema` layout.
+- Keeps an app rail on screen in three distinct layouts: artwork-led `gallery` (the default), programme-led `cinema`, and app-first `launcher`.
 - Leaves Samsung's left navigation rail available for Art Mode, SmartThings and the rest of the stock shell.
 - Retains recognition and guarded rollback of earlier private patched-assembly Home installations.
 - Saves the original app, blocker, and mask state for guarded rollback.
@@ -80,36 +80,11 @@ The modifying run:
 8. Applies and verifies the manifest.
 9. Installs the prepared Home page plugin with a read-only bind mount, publishes its artwork and theme file, and verifies the managed payload and mount state.
 
-The client private key remains on the owner's computer. The server key is placed only on that TV. A client without the generated certificate is rejected. After the technical checks pass, visually confirm Gallery and Cinema, native app launching, Continue Watching resume, remote navigation, Art Mode and SmartThings.
+The client private key remains on the owner's computer. The server key is placed only on that TV. A client without the generated certificate is rejected. After the technical checks pass, visually confirm Gallery, Cinema, Launcher, the three-choice selector, native app launching, Continue Watching resume, remote navigation, Art Mode and SmartThings.
 
-## Source-owned Home page
+## Current Home summary
 
-The page is a native NUI plugin with internal assembly name `Frame.PageSurface`. Samsung loads it from `ViewPluginPageFrameSurface.dll` in the existing page plugin directory. Its `Tizen.TV.Service.ViewPlugin.Page.Factory` implementation registers `TabMediaLayer` version 22 over the stock version 21. The normal path hosts the repository-owned surface directly from `PageViewBase`, while retaining Samsung's `NewPageModel` and nested `MultiViewModel` data. `TabMediaView` is constructed only as a lazy failure fallback. The visible Gallery and Cinema page trees, cards and remote focus behavior are maintained in this repository's source.
-
-`gallery` gives the landscape artwork most of the screen, with apps and Continue Watching side by side along the bottom. `cinema` uses the selected programme's artwork, title and saved progress above a Continue Watching row, with an app shelf along the bottom. Apps are visible on entry in both layouts. The on-page remote control switches themes; a real Gallery-to-Cinema switch was verified on the reference TV.
-
-`NativeActionBinding` validates the component identity before forwarding the original entity identifiers to Samsung's native selection handler. Live tests opened the HBO Max profile chooser, opened Live TV's tuner screen, and resumed *Slow Horses* from Continue Watching at its saved position. The tuner showed no signal, so that test establishes launch behavior rather than reception. Other apps and resume targets need their own checks.
-
-The wheel contains the owner-built plugin DLL, Gallery artwork and Live TV icon. Samsung reference assemblies and debug symbols are excluded. The earlier private DLL-pair and icon-overlay themes are legacy states for guarded recovery; they are not the architecture of this page.
-
-Version 0.5.1 includes a guarded in-place migration for the exact source-owned Home bundle shipped by 0.5.0. The migration verifies that predecessor's manifest, assets, retained scripts, original-file backups, metadata, live files and mount before replacing it. Any other old or modified bundle is rejected, and a failed migration restores and reapplies the verified predecessor.
-
-### Controlled renderer-restart profile
-
-The final profile measured the packaged plugin with SHA-256 `644231addf148e6a7bf503dcfbe59695dcaa598aedb1c89a21c09b2c046be6fe`. It compared Samsung's stock Home surface with the managed surface on one reference TV and one boot. The stock condition restored only Samsung's Home surface; every other debloat control stayed active.
-
-Two mirrored blocks ran managed–stock–stock–managed and then stock–managed–managed–stock. Each of the eight phases discarded one warmup and kept four measured cold CSFS restarts, producing sixteen measured samples per condition.
-
-| Endpoint | Stock median (Tukey IQR; range) | Managed median (Tukey IQR; range) | Stock − managed |
-| --- | ---: | ---: | ---: |
-| Start dispatch → `app_launcher` return | 592 ms (531–704; 345–1,391) | 582 ms (545–684; 417–770) | +10 ms |
-| Return → first sole-opaque CSFS observation | 2,268 ms (1,939–2,337; 1,361–2,680) | 1,829 ms (1,641–1,931; 1,331–2,060) | +439 ms |
-| Start dispatch → first sole-opaque CSFS observation | 2,838 ms (2,763–2,926; 2,283–3,076) | 2,372 ms (2,302–2,498; 2,029–2,791) | **+466 ms** |
-| Endpoint CSFS + HomeMedia PSS | 115,559 kB (114,111–128,544; 111,518–137,622) | 110,895 kB (108,993–129,261; 104,576–155,721) | +4,664 kB |
-
-The revised managed surface reached the first sole-opaque observation 466 ms earlier at the aggregate median, a 16.4% reduction relative to stock. Both complete-block differences and all four adjacent mirrored pairs favoured managed at that endpoint. Launcher-return medians differed by 10 ms; most of the timing difference appeared after return in the renderer path. The overlapping PSS ranges and four HomeMedia process episodes per condition do not support a strong general memory claim.
-
-These are descriptive results from one television, firmware and boot. The endpoint is the first compositor query which observed freshly launched CSFS as the only opaque top-level window; it is an observation upper bound rather than final pixels or input readiness. See [the benchmark protocol and interpretation limits](benchmarks/README.md) for the exact reset, identity, restoration and metric definitions. Private raw evidence stays outside Git.
+The source-owned NUI page provides Gallery, Cinema, and Launcher layouts over Samsung's native app and Continue Watching data. The current exact DLL has live same-boot install, attestation, cold-renderer, restoration, and full-screen Cinema capture evidence on the one reference TV. Its source-defined selector, focus graph, and action bridge still require physical-remote checks on this exact build. The detailed layout, implementation, proof boundary, and benchmark result appear below after the privacy settings.
 
 ## Status and rollback
 
@@ -145,13 +120,57 @@ Uninstall rechecks the recorded transaction identity, baseline, stock Home hashe
 
 This private installer establishes root and the Home changes for the **current boot**. The application disable flags, condition blockers and managed plugin payload are persistent, but runtime masks, the plugin bind mount and the mTLS root service disappear at reboot. The plugin mount is required for the page to load; persistent payload files alone do not establish reboot persistence. `recover-root` restores authenticated access so the guarded rollback can also recognize and restore that rebooted Home state.
 
-The live repository-installer migration, managed-state verification, and Gallery-to-Cinema switch were all same-boot checks. No reboot or physical power cycle has verified the final source-owned plugin revision. The research TV has an owner-user boot helper that successfully restored earlier root and Home revisions across earlier physical power cycles. A later SMACK-label correction passed a same-boot replay but has not had another changed-boot-ID test. That device-specific boot helper is therefore not enabled by this private installer. The full uninstall is implemented and covered by offline transaction tests, but has not been run on the research TV or a second device. The next release gate is a clean second-device install followed by a physical reboot, rollback, interrupted-install recovery, and full uninstall.
+The current three-theme DLL has same-boot install, attestation, renderer, benchmark-restoration, full-screen Cinema capture, and automated Gallery and Launcher stock-cycle restoration proof on the reference TV. It has no physical-remote selector or native-action proof. The Gallery and Launcher checks were one-pair regression canaries rather than publication-strength performance runs. The earlier exact two-theme DLL has same-boot migration, managed-state, Gallery-to-Cinema switch, and selected-action proof. No reboot or physical power cycle has verified either exact binary. The research TV has an owner-user boot helper that successfully restored still earlier root and Home revisions across earlier physical power cycles. A later SMACK-label correction passed a same-boot replay but has not had another changed-boot-ID test. That device-specific boot helper is therefore not enabled by this private installer. The full uninstall is implemented and covered by offline transaction tests, but has not been run on the research TV or a second device. The next release gate is a clean second-device install followed by physical interaction checks, a physical reboot, rollback, interrupted-install recovery, and full uninstall.
 
 ## Privacy choices still use Samsung's UI
 
-On the tested TV these were under **Settings → General & Privacy → Terms & Privacy → Privacy Choices**. The owner enabled **Do Not Sell or Share My Personal Information** and withdrew the optional Viewing Information, Interest-Based Advertising, and Art Store agreements. Menu names can vary by region, so the installer does not click these consent choices automatically.
+On the tested TV these were under **Settings → General & Privacy → Terms & Privacy → Privacy Choices**. The owner enabled **Do Not Sell or Share My Personal Information** and withdrew the optional Viewing Information, Interest-Based Advertisements, and Art Store agreements. Menu names can vary by region, so the installer does not click these consent choices automatically.
 
 The Samsung TV Plus launcher icon was removed through its normal long-press menu. This script disables its selected apps and services but does not automate that UI action.
+
+## Source-owned Home page
+
+The page is a native NUI plugin with internal assembly name `Frame.PageSurface`. Samsung loads it from `ViewPluginPageFrameSurface.dll` in the existing page plugin directory. Its `Tizen.TV.Service.ViewPlugin.Page.Factory` implementation registers `TabMediaLayer` version 22 over the stock version 21. The normal path hosts the repository-owned surface directly from `PageViewBase`, while retaining Samsung's `NewPageModel` and nested `MultiViewModel` data. `TabMediaView` is constructed only as a lazy failure fallback. The visible Gallery, Cinema, and Launcher page trees, selector, cards, and remote focus behavior are maintained in this repository's source.
+
+The three fixed layouts have explicit capacities and no scrolling or pagination:
+
+| Theme | App positions | Continue Watching positions | Initial focus |
+| --- | ---: | ---: | --- |
+| `gallery` · default | 6 total: Live TV + 5 native apps | 3 | Live TV |
+| `cinema` | 10 total: Live TV + 9 native apps | 5 | First available Continue Watching item, then Live TV |
+| `launcher` | 10 total: Live TV + 9 native apps | 5 full-width rows | Live TV |
+
+`gallery` gives the landscape artwork most of the screen, with apps and Continue Watching in one bottom lane. `cinema` uses a bounded, aspect-preserving treatment for the selected programme's artwork and shows its title and saved progress above a five-card row, with an app shelf along the bottom. `launcher` removes the hero, keeps ten labelled app positions across the top, and turns Continue Watching into a readable five-row queue with artwork, context, progress, provider, and remaining time. Missing or unbound native presentations are hidden, so the capacities do not promise that every installed app will appear.
+
+The compact selector is ordered Gallery, Cinema, Launcher. Each label is a distinct focus target and Select applies it directly. Left and Right traverse selector choices; Down enters the active layout. Gallery is one horizontal apps-to-programmes lane. Cinema maps vertically between its programme and app rows. Launcher has a horizontal app row above a vertical Continue Watching list: Down from any app enters the first available row, and Up from that row returns to Live TV. Rows do not wrap, Back returns to stock navigation, and an unhandled Left at a row boundary returns to Samsung's rail. A theme change restores the same semantic app or Continue Watching slot when available; otherwise it uses the initial-focus rule above. The selected theme persists as `gallery`, `cinema`, or `launcher`, with Gallery used for a fresh install.
+
+`NativeActionBinding` validates the component identity before forwarding the original entity identifiers to Samsung's native selection handler. The current three-theme DLL has no physical-remote action proof. On the earlier exact two-theme DLL, live tests opened the HBO Max profile chooser, opened Live TV's tuner screen, and resumed *Slow Horses* from Continue Watching at its saved position. The tuner showed no signal, so that result establishes launch behavior rather than reception. Those earlier checks do not validate the current selector, Launcher actions, revised Cinema path, other apps, or other resume targets.
+
+The full-size design source is [`design/home-concepts/index.html`](design/home-concepts/index.html). Its three complete 1920×1080 references are:
+
+- [`gallery-concept-v2.png`](design/home-concepts/gallery-concept-v2.png)
+- [`cinema-concept-v2.png`](design/home-concepts/cinema-concept-v2.png)
+- [`launcher-concept.png`](design/home-concepts/launcher-concept.png)
+
+The wheel contains the owner-built plugin DLL, Gallery artwork and Live TV icon. Samsung reference assemblies and debug symbols are excluded. The earlier private DLL-pair and icon-overlay themes are legacy states for guarded recovery; they are not the architecture of this page.
+
+Version 0.5.1 includes a guarded in-place migration for the exact source-owned Home bundle shipped by 0.5.0. The migration verifies that predecessor's manifest, assets, retained scripts, original-file backups, metadata, live files and mount before replacing it. Any other old or modified bundle is rejected, and a failed migration restores and reapplies the verified predecessor.
+
+### Current controlled renderer-restart result
+
+The completed private evidence stream `home-benchmark-20261024T190153Z-e6cd3cdb.jsonl` has SHA-256 `9a2bee7920c3decf3bfdfae38a538797cd08aae891bce97fe5cd653e75594e5d`. It attested the current managed DLL SHA-256 `e1febec073c31faa71626ac75b2875a9ce83aea7edef337ebd9e274af422cbc2` and starting Cinema theme on `QN55LS03FAFXZA`, firmware `T-PTMFAKUC-0090-1301.0`, boot `034479c3-225b-4fa9-a8ce-e1ef4b8e6ad9`.
+
+Two mirrored blocks ran managed–stock–stock–managed and then stock–managed–managed–stock. Each of the eight phases discarded one warmup and kept four measured cold CSFS restarts, producing sixteen measured samples per condition. Collection finished with zero recorded errors and verified restoration of managed Home and the starting Cinema theme.
+
+| Endpoint | Stock | Managed | Stock − managed |
+| --- | ---: | ---: | ---: |
+| Monotonic cold-start envelope → first sole-opaque CSFS observation | 2,840 ms median; 3,100 ms p95/max; 2,240–3,100 ms range | 2,265 ms median; 2,410 ms p95/max; 2,160–2,410 ms range | **+575 ms median; +690 ms p95** |
+| Endpoint CSFS + HomeMedia PSS | 119,903 kB median | 106,860.5 kB median | +13,042.5 kB |
+| Endpoint CSFS + HomeMedia RSS | 200,762 kB median | 185,838 kB median | +14,924 kB |
+
+The managed renderer reached the observed endpoint 575 ms earlier at the median, a 20.2% reduction relative to stock, and 690 ms earlier at p95, a 22.3% reduction. Both complete-block median effects were positive at +580 ms and +560 ms. All four adjacent mirrored phase-pair effects were also positive at +605 ms, +570 ms, +295 ms, and +630 ms. Those monotonic comparisons are an offline reanalysis of the raw samples using the gate rules now implemented. The retained live summary itself passed the earlier wall-clock gate. In this run the uptime envelope includes the adjacent wall-clock reads, with at most 69 ms absolute wall-versus-uptime difference in any measured sample; both clocks agree on every aggregate, block, and adjacent-pair direction. The harness now uses uptime for the live gate and places future uptime samples immediately before dispatch and immediately after the successful compositor observation.
+
+The PSS and RSS values are descriptive endpoint snapshots from one television and one boot. They are not peaks and do not establish a general memory reduction. The timing endpoint is the first compositor query which observed freshly launched CSFS as the only opaque top-level window; it is an observation upper bound rather than proof of final pixels or input readiness. See [the benchmark protocol and interpretation limits](benchmarks/README.md) for the exact reset, identity, restoration, clock, and metric definitions. Private raw evidence stays outside Git.
 
 ## Tests
 

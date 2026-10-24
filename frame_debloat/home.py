@@ -9,6 +9,7 @@ import json
 import os
 import secrets
 import shlex
+import stat
 import tarfile
 from pathlib import Path
 from importlib import resources
@@ -44,7 +45,8 @@ LEGACY_PATCHED_HASHES = {
 }
 LEGACY_BANNER_SHA256 = "b76aa0941ca6f3ef2d62607331edb44d02c68f3999e8fec13104b8b09c3e20f8"
 LEGACY_ROLLBACK_SHA256 = "8887ef63866631eec82aabd654fe20110eb3091fe24a6ebf0cb29ca1029782e2"
-THEMES = ("gallery", "cinema")
+PREVIOUS_SURFACE_THEMES = ("gallery", "cinema")
+THEMES = (*PREVIOUS_SURFACE_THEMES, "launcher")
 THEME_STORE_IDS = (
     "3202301029760",
     "3201910019365",
@@ -86,11 +88,11 @@ def theme_assets() -> dict[str, bytes]:
         raise HomeError("Home theme archive hash mismatch")
     expected = {
         f"{theme}/{store_id}/{size}.png"
-        for theme in THEMES
+        for theme in PREVIOUS_SURFACE_THEMES
         for store_id in THEME_STORE_IDS
         for size in ("152x152", "104x104")
     }
-    expected.update(f"{theme}/{LIVE_TV_THEME_ASSET}" for theme in THEMES)
+    expected.update(f"{theme}/{LIVE_TV_THEME_ASSET}" for theme in PREVIOUS_SURFACE_THEMES)
     result: dict[str, bytes] = {}
     with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as archive:
         for member in archive.getmembers():
@@ -195,16 +197,49 @@ def _icon_inspect_lines() -> str:
     return "\n".join(lines)
 
 
+def _replace_private_file(path: Path, data: bytes) -> None:
+    directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    directory_fd = os.open(path.parent, directory_flags)
+    temporary = f".{path.name}.{secrets.token_hex(12)}.tmp"
+    created = False
+    try:
+        try:
+            current = os.stat(path.name, dir_fd=directory_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(current.st_mode):
+                raise HomeError(f"refusing to replace non-regular local state: {path}")
+
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(temporary, flags, 0o600, dir_fd=directory_fd)
+        created = True
+        try:
+            stream = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)
+            raise
+        with stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path.name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+        created = False
+        os.fsync(directory_fd)
+    finally:
+        try:
+            if created:
+                try:
+                    os.unlink(temporary, dir_fd=directory_fd)
+                except FileNotFoundError:
+                    pass
+        finally:
+            os.close(directory_fd)
+
+
 def _home_stage_journal(state_directory: Path, stage: str, committed: bool) -> None:
-    path = state_directory / "home-stage.json"
-    temporary = path.with_suffix(".json.tmp")
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        json.dump({"schema": 1, "stage": stage, "committed": committed}, stream, sort_keys=True)
-        stream.write("\n")
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(temporary, path)
+    data = (json.dumps({"schema": 1, "stage": stage, "committed": committed}, sort_keys=True) + "\n").encode()
+    _replace_private_file(state_directory / "home-stage.json", data)
 
 
 def _read_home_stage(state_directory: Path) -> str | None:
@@ -234,10 +269,14 @@ def cleanup_home_stage(transport: TlsRootTransport, state_directory: Path) -> No
     if stage is None:
         return
     quoted = shlex.quote(stage)
+    previous = shlex.quote(stage + ".previous")
     transport.run(
         f"set -eu; test ! -e {shlex.quote(MUTATION_LOCK)}; test ! -L {shlex.quote(MUTATION_LOCK)}; "
         f"test ! -e {quoted}/.mutation-running; test ! -L {quoted}/.mutation-running; "
-        f"if test -e {shlex.quote(PERSISTENT)} || test -e {shlex.quote(LEGACY_PERSISTENT)}; then test ! -e {quoted}; "
+        f"test ! -e {previous}/.mutation-running; test ! -L {previous}/.mutation-running; "
+        f"test ! -e {previous}; test ! -L {previous}; "
+        f"if test -e {shlex.quote(PERSISTENT)} || test -e {shlex.quote(LEGACY_PERSISTENT)}; then "
+        f"test ! -e {quoted}; test ! -L {quoted}; "
         f"else rm -rf -- {quoted}; fi"
     )
 
@@ -395,11 +434,11 @@ def _inspect_legacy_home(transport: TlsRootTransport) -> str:
     theme_cases = "\n".join(
         f"  {theme})\n{_theme_hash_checks(LEGACY_PERSISTENT, theme)}\n{_assembly_hash_checks(LEGACY_PERSISTENT, theme)}\n"
         f"    home_hash={THEME_PATCHED_HASHES[theme]['CompHome.dll']}; terra_hash={THEME_PATCHED_HASHES[theme]['CompTerra.dll']}\n    ;;"
-        for theme in THEMES
+        for theme in PREVIOUS_SURFACE_THEMES
     )
     legacy_theme_cases = "\n".join(
         f"  {theme})\n{_theme_hash_checks(LEGACY_PERSISTENT, theme)}\n    ;;"
-        for theme in THEMES
+        for theme in PREVIOUS_SURFACE_THEMES
     )
     icon_inspection = _icon_inspect_lines()
     command = _surface_header() + _legacy_mount_guards() + f"""set -eu
@@ -550,14 +589,23 @@ SURFACE_DLL = "/opt/usr/apps/com.samsung.tv.coba.edenview/shared/res/ViewPluginP
 CSFS_DATA = "/opt/usr/home/owner/apps_rw/com.samsung.tv.csfs/data"
 SURFACE_THEME = f"{CSFS_DATA}/frame-home-theme"
 SURFACE_HASHES = {
+    "ViewPluginPageFrameSurface.dll": "e1febec073c31faa71626ac75b2875a9ce83aea7edef337ebd9e274af422cbc2",
+    "gallery-artwork.jpg": "6730ec291958ed2d45497b94e85834636b1dba96a42a72fc4b825915bd7727f4",
+    "live-tv.png": "fee74d1990ebd01070042139943c4acf95e8e959188d4ffa5658ad032bf241d1",
+}
+# The one supported in-place predecessor is the exact two-theme bundle already
+# installed on the reference TV. Keep this explicit: accepting arbitrary old
+# bundle metadata would turn an upgrade into an unbounded trust decision.
+PREVIOUS_SURFACE_HASHES = {
     "ViewPluginPageFrameSurface.dll": "644231addf148e6a7bf503dcfbe59695dcaa598aedb1c89a21c09b2c046be6fe",
     "gallery-artwork.jpg": "6730ec291958ed2d45497b94e85834636b1dba96a42a72fc4b825915bd7727f4",
     "live-tv.png": "fee74d1990ebd01070042139943c4acf95e8e959188d4ffa5658ad032bf241d1",
 }
-# The one supported in-place predecessor is the source-owned bundle shipped by
-# origin/main at bf46ea4.  Keep this explicit: accepting arbitrary old bundle
-# metadata would turn an upgrade into an unbounded trust decision.
-PREVIOUS_SURFACE_HASHES = {
+# Migration-only lineage. The immediate predecessor allowed these exact asset
+# hashes in its retained scripts, and its upgrade flow could leave this bundle
+# in the local prepared manifest after the TV had advanced one release. Never
+# accept it as an ordinary current or remote manifest.
+FORMER_PREVIOUS_SURFACE_HASHES = {
     "ViewPluginPageFrameSurface.dll": "81bf5f7af93f9082c89c41b8a1422a52e3bb94cdd1dc2219965bf6441633b120",
     "gallery-artwork.jpg": "a2c6fb940277cb67dae509693a0c2295b3179f8fe39e6dcc2a5ab778c2491e21",
     "live-tv.png": "54f394f0bff2f6a6e536386e6299df444b1b9da05ce5ab4b80bfab10ffe48b68",
@@ -565,6 +613,14 @@ PREVIOUS_SURFACE_HASHES = {
 SURFACE_FILES = ("gallery-artwork.jpg", "live-tv.png", "frame-home-theme")
 EMPTY_SHA256 = _sha(b"")
 CSFS_LABEL = "User::Pkg::com.samsung.tv.csfs"
+
+
+def _surface_themes(bundle: dict[str, str]) -> tuple[str, ...]:
+    if bundle in (PREVIOUS_SURFACE_HASHES, FORMER_PREVIOUS_SURFACE_HASHES):
+        return PREVIOUS_SURFACE_THEMES
+    if bundle == SURFACE_HASHES:
+        return THEMES
+    raise HomeError("Home surface bundle has no supported themes")
 
 
 def surface_assets() -> dict[str, bytes]:
@@ -630,6 +686,10 @@ def _current_profile(profile: dict) -> dict:
     return _profile(profile["originals"], profile["data_parent"])
 
 
+def _rebundle_profile(profile: dict, bundle: dict[str, str]) -> dict:
+    return _validate_profile({**profile, "bundle": dict(bundle)}, bundle)
+
+
 def _manifest_bytes(profile: dict) -> bytes:
     return (json.dumps(_validate_profile(profile), sort_keys=True) + "\n").encode()
 
@@ -637,6 +697,17 @@ def _manifest_bytes(profile: dict) -> bytes:
 def _parse_manifest(data: bytes) -> dict:
     try:
         return _validate_profile(json.loads(data))
+    except (ValueError, UnicodeError) as exc:
+        raise HomeError("Home surface manifest is unreadable") from exc
+
+
+def _parse_prepared_manifest(data: bytes) -> dict:
+    """Parse local preparation, including the one exact stale upgrade lineage."""
+    try:
+        value = json.loads(data)
+        if isinstance(value, dict) and value.get("bundle") == FORMER_PREVIOUS_SURFACE_HASHES:
+            return _validate_profile(value, FORMER_PREVIOUS_SURFACE_HASHES)
+        return _validate_profile(value)
     except (ValueError, UnicodeError) as exc:
         raise HomeError("Home surface manifest is unreadable") from exc
 
@@ -1044,13 +1115,17 @@ def _surface_original_checks(profile: dict) -> str:
 
 
 def _surface_file_guards(profile: dict, bundle: dict[str, str] | None = None,
-                         allow_previous: bool = False) -> str:
+                         allow_previous: bool = False,
+                         previous_hashes: dict[str, str] | None = None) -> str:
     bundle = profile["bundle"] if bundle is None else bundle
+    themes = _surface_themes(bundle)
+    if previous_hashes is None:
+        previous_hashes = PREVIOUS_SURFACE_HASHES
     lines = []
     for name, original in sorted(profile["originals"].items()):
-        allowed = ([bundle[name]] if name in bundle else [_sha(f"{theme}\n".encode()) for theme in THEMES])
-        if allow_previous and name in PREVIOUS_SURFACE_HASHES:
-            allowed.append(PREVIOUS_SURFACE_HASHES[name])
+        allowed = ([bundle[name]] if name in bundle else [_sha(f"{theme}\n".encode()) for theme in themes])
+        if allow_previous and name in previous_hashes:
+            allowed.append(previous_hashes[name])
         if original is not None:
             allowed.append(original["sha256"])
         lines.append(f'''target="$data/{name}"
@@ -1093,7 +1168,7 @@ def _active_checks(bundle: dict[str, str] = SURFACE_HASHES) -> str:
         lines.append(f'regular "$data/{name}"; metadata_matches "$data/{name}" 5001 1051 660 {CSFS_LABEL}')
         if name != "frame-home-theme":
             lines.append(f'test "$(digest "$data/{name}")" = {bundle[name]}')
-    lines.append(f'case "$(cat "$data/frame-home-theme")" in {"|".join(THEMES)}) ;; *) exit 78 ;; esac')
+    lines.append(f'case "$(cat "$data/frame-home-theme")" in {"|".join(_surface_themes(bundle))}) ;; *) exit 78 ;; esac')
     return "\n".join(lines) + "\n"
 
 
@@ -1106,17 +1181,19 @@ def _rollback_postconditions(profile: dict) -> str:
 
 def _home_apply_script(profile: dict, bundle: dict[str, str], runtime: str,
                        mutation: str, phased_restart: bool,
-                       allow_previous: bool = False) -> str:
+                       allow_previous: bool = False,
+                       previous_hashes: dict[str, str] | None = None) -> str:
     _validate_profile(profile, bundle)
+    themes = _surface_themes(bundle)
     result = (_surface_header() + runtime + mutation + _parent_guard(profile)
               + _legacy_clean_guards() + _surface_bundle_checks(bundle) + _surface_original_checks(profile)
               + 'quiesce\n' + _parent_guard(profile) + _surface_plugin_guard(bundle=bundle)
-              + _surface_file_guards(profile, bundle, allow_previous) + f'''
+              + _surface_file_guards(profile, bundle, allow_previous, previous_hashes) + f'''
 theme=$(cat "$p/theme")
-case "$theme" in {'|'.join(THEMES)}) ;; *) exit 78 ;; esac
+case "$theme" in {'|'.join(themes)}) ;; *) exit 78 ;; esac
 if test -f "$data/frame-home-theme"; then
   live_theme=$(cat "$data/frame-home-theme")
-  case "$live_theme" in {'|'.join(THEMES)}) theme=$live_theme ;; esac
+  case "$live_theme" in {'|'.join(themes)}) theme=$live_theme ;; esac
 fi
 printf '%s\\n' "$theme" > "$p/theme.next"
 mv -T "$p/theme.next" "$p/theme"
@@ -1148,12 +1225,22 @@ def home_apply_script(profile: dict) -> str:
 
 
 def _previous_home_apply_script(profile: dict) -> str:
-    return _home_apply_script(profile, PREVIOUS_SURFACE_HASHES, _previous_runtime_functions(),
-                              _previous_mutation_context(), False)
+    # Reproduce the exact retained scripts installed with the immediate
+    # predecessor. That release already used the current runtime and phased
+    # restart protocol, and allowed its own exact predecessor during apply.
+    return _home_apply_script(profile, PREVIOUS_SURFACE_HASHES, _runtime_functions(),
+                              _mutation_context(), True, True,
+                              FORMER_PREVIOUS_SURFACE_HASHES)
+
+
+def _former_home_apply_script(profile: dict) -> str:
+    return _home_apply_script(profile, FORMER_PREVIOUS_SURFACE_HASHES,
+                              _previous_runtime_functions(), _previous_mutation_context(), False)
 
 
 def _home_rollback_script(profile: dict, bundle: dict[str, str], runtime: str,
-                          mutation: str, allow_previous: bool = False) -> str:
+                          mutation: str, allow_previous: bool = False,
+                          previous_hashes: dict[str, str] | None = None) -> str:
     _validate_profile(profile, bundle)
     restore = []
     for name, original in sorted(profile["originals"].items()):
@@ -1164,7 +1251,7 @@ def _home_rollback_script(profile: dict, bundle: dict[str, str], runtime: str,
     return (_surface_header() + runtime + mutation + _parent_guard(profile)
             + _surface_bundle_checks(bundle) + _surface_original_checks(profile) + 'quiesce\n'
             + _parent_guard(profile) + _surface_plugin_guard(require_readonly=False, bundle=bundle)
-            + _surface_file_guards(profile, bundle, allow_previous) + f'''
+            + _surface_file_guards(profile, bundle, allow_previous, previous_hashes) + f'''
 if one_mount "$plugin"; then umount "$plugin"; fi
 no_mount "$plugin"
 if test -e "$plugin"; then
@@ -1182,12 +1269,21 @@ def home_rollback_script(profile: dict) -> str:
 
 
 def _previous_home_rollback_script(profile: dict) -> str:
-    return _home_rollback_script(profile, PREVIOUS_SURFACE_HASHES, _previous_runtime_functions(),
-                                 _previous_mutation_context())
+    return _home_rollback_script(profile, PREVIOUS_SURFACE_HASHES, _runtime_functions(),
+                                 _mutation_context(), True, FORMER_PREVIOUS_SURFACE_HASHES)
+
+
+def _former_home_rollback_script(profile: dict) -> str:
+    return _home_rollback_script(profile, FORMER_PREVIOUS_SURFACE_HASHES,
+                                 _previous_runtime_functions(), _previous_mutation_context())
 
 
 def _prepared_surface_manifest(state_directory: Path) -> Path:
     return state_directory / "home" / "surface-manifest.json"
+
+
+def _replace_prepared_surface_manifest(state_directory: Path, profile: dict) -> None:
+    _replace_private_file(_prepared_surface_manifest(state_directory), _manifest_bytes(profile))
 
 
 def _surface_preflight() -> str:
@@ -1272,13 +1368,30 @@ def _script_payloads(profile: dict) -> dict[str, bytes]:
             "home-postrollback.sh": _rollback_postconditions(profile).encode()}
 
 
+def _former_script_payloads(profile: dict) -> dict[str, bytes]:
+    profile = _validate_profile(profile, FORMER_PREVIOUS_SURFACE_HASHES)
+    return {
+        "home-apply.sh": _former_home_apply_script(profile).encode(),
+        "home-rollback.sh": _former_home_rollback_script(profile).encode(),
+        "home-postrollback.sh": _rollback_postconditions(profile).encode(),
+    }
+
+
+def _validate_script_payload_lines(payloads: dict[str, bytes]) -> str:
+    return "".join(
+        f'regular "$p/{name}"; test -r "$p/{name}"; test "$(stat -c \'%u:%g:%a\' "$p/{name}")" = 0:0:700; test "$(digest "$p/{name}")" = {_sha(data)}\n'
+        for name, data in payloads.items()
+    )
+
+
 def _validate_script_lines(profile: dict) -> str:
-    return "".join(f'regular "$p/{name}"; test -r "$p/{name}"; test "$(stat -c \'%u:%g:%a\' "$p/{name}")" = 0:0:700; test "$(digest "$p/{name}")" = {_sha(data)}\n'
-                   for name, data in _script_payloads(profile).items())
+    return _validate_script_payload_lines(_script_payloads(profile))
 
 
-def _manifest_check(profile: dict) -> str:
-    return f'regular "$p/manifest.json"; test "$(digest "$p/manifest.json")" = {_sha(_manifest_bytes(profile))}\n'
+def _manifest_check(profile: dict, bundle: dict[str, str] | None = None) -> str:
+    data = (_manifest_bytes(profile) if bundle is None else
+            (json.dumps(_validate_profile(profile, bundle), sort_keys=True) + "\n").encode())
+    return f'regular "$p/manifest.json"; test "$(digest "$p/manifest.json")" = {_sha(data)}\n'
 
 
 def _upgrade_install_action(predecessor: dict, profile: dict, payloads: dict[str, bytes],
@@ -1293,7 +1406,7 @@ def _upgrade_install_action(predecessor: dict, profile: dict, payloads: dict[str
         for name, data in payloads.items() if name != "theme"
     )
     prepared_checks += f'''regular {stage}/theme
-case "$(cat {stage}/theme)" in {'|'.join(THEMES)}) ;; *) exit 78 ;; esac
+case "$(cat {stage}/theme)" in {'|'.join(PREVIOUS_SURFACE_THEMES)}) ;; *) exit 78 ;; esac
 test "$(cat {stage}/theme)" = "$upgrade_theme"
 '''
     copied_backups = []
@@ -1327,12 +1440,13 @@ upgrade_theme=
 mutation_recover() {{
   if test "$upgrade_committed" = 1; then
     rm -f -- "$p/.mutation-running" {stage}/.mutation-running {previous}/.mutation-running
+    test ! -e {previous}; test ! -L {previous}
     return 0
   fi
   (
     set -eu
     if test "$current_installed" = 1; then
-''' + _parent_guard(profile) + current_directory + transition_live + f'''      case "$(cat "$p/theme")" in {'|'.join(THEMES)}) ;; *) exit 78 ;; esac
+''' + _parent_guard(profile) + current_directory + transition_live + f'''      case "$(cat "$p/theme")" in {'|'.join(PREVIOUS_SURFACE_THEMES)}) ;; *) exit 78 ;; esac
       test "$(cat "$p/theme")" = "$upgrade_theme"
       quiesce
 ''' + _parent_guard(profile) + current_directory + transition_live + f'''      test "$(cat "$p/theme")" = "$upgrade_theme"
@@ -1349,7 +1463,7 @@ mutation_recover() {{
     if test "$old_moved" = 1 || test "$old_unmounted" = 1; then
 ''' + _parent_guard(predecessor) + predecessor_directory
             + _surface_plugin_guard(require_readonly=False, bundle=PREVIOUS_SURFACE_HASHES)
-            + _surface_file_guards(profile, SURFACE_HASHES, True) + f'''      case "$upgrade_theme" in {'|'.join(THEMES)}) ;; *) exit 78 ;; esac
+            + _surface_file_guards(profile, SURFACE_HASHES, True) + f'''      case "$upgrade_theme" in {'|'.join(PREVIOUS_SURFACE_THEMES)}) ;; *) exit 78 ;; esac
       test "$(cat "$p/theme")" = "$upgrade_theme"
       quiesce
 ''' + _parent_guard(predecessor) + _surface_file_guards(profile, SURFACE_HASHES, True) + f'''      publish "$p/gallery-artwork.jpg" "$data/gallery-artwork.jpg" 5001 1051 660 {CSFS_LABEL}
@@ -1363,7 +1477,7 @@ mutation_recover() {{
 }}
 printf '%s\n' "$$" > {stage}/.mutation-running
 ''' + _parent_guard(predecessor) + checks + _legacy_clean_guards()
-            + predecessor_directory + predecessor_live + f'''case "$(cat "$p/theme")" in {'|'.join(THEMES)}) ;; *) exit 78 ;; esac
+            + predecessor_directory + predecessor_live + f'''case "$(cat "$p/theme")" in {'|'.join(PREVIOUS_SURFACE_THEMES)}) ;; *) exit 78 ;; esac
 upgrade_theme=$(cat "$p/theme")
 mkdir -m 700 {stage}/originals
 ''' + "\n".join(copied_backups) + f'''
@@ -1385,20 +1499,134 @@ mv -T {stage} "$p"
 current_installed=1
 run_checked "$p/home-apply.sh" {apply_hash} "$mutation_token"
 ''' + _parent_guard(profile) + _active_checks(SURFACE_HASHES) + f'''rm -f -- "$p/.mutation-running"
-upgrade_committed=1
 rm -rf -- {previous}
+test ! -e {previous}; test ! -L {previous}
+upgrade_committed=1
 printf 'Home surface postconditions verified\n'
 ''')
 
 
+def _lineage_predecessor_profile(profile: dict) -> dict:
+    profile = _validate_profile(profile)
+    if profile["bundle"] == SURFACE_HASHES:
+        return _rebundle_profile(profile, PREVIOUS_SURFACE_HASHES)
+    if profile["bundle"] == PREVIOUS_SURFACE_HASHES:
+        return _rebundle_profile(profile, FORMER_PREVIOUS_SURFACE_HASHES)
+    raise HomeError("Home surface has no supported upgrade predecessor")
+
+
+def _upgrade_reconciliation_body(profile: dict, stage: str) -> str:
+    profile = _validate_profile(profile)
+    predecessor = _lineage_predecessor_profile(profile)
+    predecessor_bundle = predecessor["bundle"]
+    predecessor_scripts = (
+        _former_script_payloads(predecessor)
+        if predecessor_bundle == FORMER_PREVIOUS_SURFACE_HASHES
+        else _script_payloads(predecessor)
+    )
+    current_directory = (
+        _manifest_check(profile)
+        + _surface_bundle_checks(profile["bundle"])
+        + _surface_original_checks(profile)
+        + _validate_script_lines(profile)
+    )
+    predecessor_directory = (
+        _manifest_check(predecessor, predecessor_bundle)
+        + _surface_bundle_checks(predecessor_bundle)
+        + _surface_original_checks(predecessor)
+        + _validate_script_payload_lines(predecessor_scripts)
+    )
+    quoted_stage = shlex.quote(stage)
+    quoted_previous = shlex.quote(stage + ".previous")
+    return (
+        _parent_guard(profile)
+        + _legacy_clean_guards()
+        + current_directory
+        + _active_checks(profile["bundle"])
+        + f'''test ! -e {quoted_stage}; test ! -L {quoted_stage}
+if test -e {quoted_previous} || test -L {quoted_previous}; then
+  test -d {quoted_previous}; test ! -L {quoted_previous}
+  p={quoted_previous}
+'''
+        + _parent_guard(predecessor)
+        + predecessor_directory
+        + '''absent "$p/.mutation-running"
+'''
+        + f'''p={shlex.quote(PERSISTENT)}
+  rm -rf -- {quoted_previous}
+fi
+test ! -e {quoted_previous}; test ! -L {quoted_previous}
+p={shlex.quote(PERSISTENT)}
+'''
+        + _parent_guard(profile)
+        + current_directory
+        + _active_checks(profile["bundle"])
+        + "printf 'Home upgrade reconciliation verified\\n'\n"
+    )
+
+
+def _reconcile_completed_upgrade(transport: TlsRootTransport, profile: dict,
+                                 stage: str | None) -> None:
+    if stage is None:
+        return
+    # Build and validate every local byte before acquiring the remote lease.
+    body = _upgrade_reconciliation_body(profile, stage)
+    token = _acquire_mutation(transport)
+    action = _surface_header() + _mutation_context(token, owns=True) + body
+    if "Home upgrade reconciliation verified" not in transport.run(action):
+        raise HomeError("Home surface upgrade reconciliation returned an unexpected result")
+
+
+def _advance_local_upgrade_state(state_directory: Path, prepared: dict, profile: dict,
+                                 stage: str | None) -> None:
+    # The prepared manifest selects the remote operation on retry, so advance it
+    # before committing the journal. A failure before either write remains
+    # predecessor/current reconcilable; a journal failure remains current/current
+    # idempotent.
+    if prepared != profile:
+        _replace_prepared_surface_manifest(state_directory, profile)
+    if stage is not None:
+        _home_stage_journal(state_directory, stage, True)
+
+
 def install_prepared_home(transport: TlsRootTransport, state_directory: Path) -> None:
-    prepared = _parse_manifest(_prepared_surface_manifest(state_directory).read_bytes())
+    prepared = _parse_prepared_manifest(_prepared_surface_manifest(state_directory).read_bytes())
+    former_upgrade = prepared["bundle"] == FORMER_PREVIOUS_SURFACE_HASHES
+    if former_upgrade:
+        reconciled = _rebundle_profile(prepared, PREVIOUS_SURFACE_HASHES)
+        if inspect_home(transport) != "managed" or _read_surface_manifest(transport) != reconciled:
+            raise HomeError(
+                "former Home upgrade preparation requires the exact managed predecessor"
+            )
+        stage = _read_home_stage(state_directory)
+        _reconcile_completed_upgrade(transport, reconciled, stage)
+        _advance_local_upgrade_state(state_directory, prepared, reconciled, stage)
+        return
+
     upgrade = prepared["bundle"] == PREVIOUS_SURFACE_HASHES
     profile = _current_profile(prepared)
+
+    state = inspect_home(transport)
+    if state == "managed":
+        remote = _read_surface_manifest(transport)
+        if remote == profile:
+            stage = _read_home_stage(state_directory)
+            _reconcile_completed_upgrade(transport, profile, stage)
+            _advance_local_upgrade_state(state_directory, prepared, profile, stage)
+            return
+        if not upgrade or remote != prepared:
+            raise HomeError("installed Home surface profile does not match this preparation")
+    elif state == "recoverable":
+        raise HomeError("installed Home surface is recoverable, not fully managed")
+    elif upgrade:
+        raise HomeError("prepared Home upgrade requires the exact managed predecessor")
+    elif state != "absent":
+        raise HomeError("fresh Home installation requires an absent managed surface")
+
     payloads = {**surface_assets(), "manifest.json": _manifest_bytes(profile), "theme": b"gallery\n", **_script_payloads(profile)}
-    token = _acquire_mutation(transport)
     stage = f"/opt/frame-debloat-home-stage-{secrets.token_hex(6)}"
     _home_stage_journal(state_directory, stage, False)
+    token = _acquire_mutation(transport)
     if upgrade:
         transport.run(f"set -eu; test -d {PERSISTENT}; test ! -L {PERSISTENT}; "
                       f"test ! -e {PERSISTENT}/.mutation-running; test ! -e {LEGACY_PERSISTENT}; "
@@ -1414,7 +1642,7 @@ def install_prepared_home(transport: TlsRootTransport, state_directory: Path) ->
             action = _upgrade_install_action(prepared, profile, payloads, token, stage)
             if "Home surface postconditions verified" not in transport.run(action):
                 raise HomeError("Home surface upgrade returned an unexpected result")
-            _home_stage_journal(state_directory, stage, True)
+            _advance_local_upgrade_state(state_directory, prepared, profile, stage)
             return
         checks = "".join(f'regular {stage}/{name}; test "$(digest {stage}/{name})" = {_sha(data)}\n' for name, data in payloads.items())
         backups = []
@@ -1512,14 +1740,15 @@ fi
         raise HomeError("Home state inspection returned an unexpected result")
     profile = _read_surface_manifest(transport)
     bundle = profile["bundle"]
+    themes = _surface_themes(bundle)
     allow_previous = bundle == SURFACE_HASHES
     command = (_surface_header() + 'absent "$mutation_lock"\n' + _parent_guard(profile) + _legacy_clean_guards()
                + _manifest_check(profile) + _surface_bundle_checks(bundle)
                + _surface_original_checks(profile) + _validate_script_lines(profile)
                + _surface_plugin_guard(require_readonly=False, bundle=bundle)
-               + _surface_file_guards(profile, bundle, allow_previous) + '''
+               + _surface_file_guards(profile, bundle, allow_previous) + f'''
 theme=$(cat "$p/theme")
-case "$theme" in gallery|cinema) ;; *) exit 78 ;; esac
+case "$theme" in {'|'.join(themes)}) ;; *) exit 78 ;; esac
 if no_mount "$plugin"; then
   absent "$mutation_lock"
   printf 'HOME_STATE=recoverable\\n'
@@ -1542,13 +1771,14 @@ def get_home_theme(transport: TlsRootTransport) -> str:
     if state not in ("managed", "recoverable"):
         raise HomeError("Home themes require an installed managed Home surface")
     profile = _read_surface_manifest(transport)
+    themes = _surface_themes(profile["bundle"])
     command = (_surface_header() + 'absent "$mutation_lock"\n' + _parent_guard(profile) + f'''regular "$data/frame-home-theme"
 theme=$(cat "$data/frame-home-theme")
 absent "$mutation_lock"
-case "$theme" in {'|'.join(THEMES)}) printf 'HOME_THEME=%s\\n' "$theme" ;; *) exit 78 ;; esac
+case "$theme" in {'|'.join(themes)}) printf 'HOME_THEME=%s\\n' "$theme" ;; *) exit 78 ;; esac
 ''')
     result = transport.run(command).strip()
-    if result not in tuple(f"HOME_THEME={theme}" for theme in THEMES):
+    if result not in tuple(f"HOME_THEME={theme}" for theme in themes):
         raise HomeError("Home theme query returned an unexpected result")
     return result.split("=", 1)[1]
 
@@ -1559,6 +1789,8 @@ def set_home_theme(transport: TlsRootTransport, theme: str) -> None:
     previous = get_home_theme(transport)
     profile = _read_surface_manifest(transport)
     bundle = profile["bundle"]
+    if theme not in _surface_themes(bundle):
+        raise HomeError(f"Home theme is not supported by the installed bundle: {theme}")
     allow_previous = bundle == SURFACE_HASHES
     apply_hash = _sha(_script_payloads(profile)["home-apply.sh"])
     token = _acquire_mutation(transport)

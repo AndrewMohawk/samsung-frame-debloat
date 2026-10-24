@@ -56,6 +56,10 @@ OWNER_SURFACE_MANIFEST = Path("surface-migration-v1/home/surface-manifest.json")
 OWNER_HOME_STAGE = Path("surface-migration-v1/home-stage.json")
 TLS_FILES = ("client.crt", "client.key", "server-pin.sha256")
 VMSTAT_INTERVAL_KEYS = ("pgfault", "pgmajfault", "pswpin", "pswpout")
+MANAGED_PRIMARY_DLL = "ViewPluginPageFrameSurface.dll"
+RELEASE_GATE_PRIMARY_METRIC = "cold_start_to_opaque_uptime_ms"
+RELEASE_GATE_MINIMUM_BLOCKS = 2
+RELEASE_GATE_MINIMUM_TRIALS_PER_PHASE = 4
 DEFAULT_OUTPUT_DIRECTORY = Path(__file__).resolve().parent / "results"
 SECTION_BEGIN = re.compile(r"^@@BEGIN ([A-Za-z0-9_.-]+)$")
 SECTION_END = re.compile(r"^@@END ([A-Za-z0-9_.-]+)$")
@@ -83,6 +87,9 @@ class Options:
     settle_s: Decimal
     transport_timeout_s: float
     cold_home: bool
+    expected_managed_dll_sha256: str | None = None
+    expected_starting_theme: str | None = None
+    release_gate: bool = False
 
 
 def utc_now() -> str:
@@ -91,6 +98,50 @@ def utc_now() -> str:
 
 def sha256_bytes(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
+
+
+def managed_candidate_attestation(
+    bundle: dict[str, str],
+    starting_theme: str,
+    expected_managed_dll_sha256: str | None,
+    expected_starting_theme: str | None,
+) -> dict[str, Any]:
+    """Describe the exact managed candidate and evaluate opt-in expectations."""
+    bundle_sha256 = dict(sorted(bundle.items()))
+    if not bundle_sha256 or any(
+        not isinstance(name, str)
+        or not isinstance(digest, str)
+        or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+        for name, digest in bundle_sha256.items()
+    ):
+        raise BenchmarkError("managed Home bundle contains an invalid SHA-256 map")
+    primary_sha256 = bundle_sha256.get(MANAGED_PRIMARY_DLL)
+    if primary_sha256 is None:
+        raise BenchmarkError(
+            f"managed Home bundle does not identify {MANAGED_PRIMARY_DLL}"
+        )
+    checks = {
+        "managed_dll_sha256": (
+            expected_managed_dll_sha256 is None
+            or primary_sha256 == expected_managed_dll_sha256
+        ),
+        "starting_theme": (
+            expected_starting_theme is None
+            or starting_theme == expected_starting_theme
+        ),
+    }
+    return {
+        "bundle_sha256": bundle_sha256,
+        "primary_dll": MANAGED_PRIMARY_DLL,
+        "primary_dll_sha256": primary_sha256,
+        "starting_theme": starting_theme,
+        "expectations": {
+            "primary_dll_sha256": expected_managed_dll_sha256,
+            "starting_theme": expected_starting_theme,
+        },
+        "expectation_checks": checks,
+        "expectations_passed": all(checks.values()),
+    }
 
 
 def condition_order_for_block(block: int, protocol: str = "paired") -> tuple[str, ...]:
@@ -288,6 +339,178 @@ def distribution(values: Iterable[float]) -> dict[str, Any]:
     }
 
 
+def release_gate_report(
+    enabled: bool,
+    benchmark_status: str,
+    options: Any,
+    aggregate: dict[str, dict[str, dict[str, Any]]],
+    phases: list[dict[str, Any]],
+    block_differences: list[dict[str, Any]],
+    adjacent_phase_pair_differences: list[dict[str, Any]],
+    managed_candidate: dict[str, Any],
+    restoration: dict[str, Any],
+    errors: list[dict[str, str]],
+) -> dict[str, Any]:
+    """Evaluate the opt-in publication gate without changing benchmark status."""
+    requirements = {
+        "trial_mode": "cold_renderer_restart",
+        "protocol": "mirrored",
+        "minimum_complete_blocks": RELEASE_GATE_MINIMUM_BLOCKS,
+        "minimum_trials_per_phase": RELEASE_GATE_MINIMUM_TRIALS_PER_PHASE,
+        "minimum_measured_samples_per_condition": (
+            RELEASE_GATE_MINIMUM_BLOCKS
+            * 2
+            * RELEASE_GATE_MINIMUM_TRIALS_PER_PHASE
+        ),
+        "primary_metric": RELEASE_GATE_PRIMARY_METRIC,
+        "wall_clock_metrics_are_diagnostic_only": True,
+        "aggregate_comparisons": ["median", "p95_nearest_rank"],
+        "effect_rule": "every primary stock_minus_managed effect must be greater than zero",
+        "exact_candidate_expectations_required": True,
+        "restoration_verified_required": True,
+        "zero_errors_required": True,
+    }
+    if not enabled:
+        return {
+            "enabled": False,
+            "status": "not_requested",
+            "passed": None,
+            "requirements": requirements,
+        }
+
+    blocks = int(getattr(options, "blocks", 0))
+    trials = int(getattr(options, "trials", 0))
+    protocol = getattr(options, "protocol", None)
+    cold_home = bool(getattr(options, "cold_home", False))
+    if protocol in PROTOCOLS:
+        expected_phase_rows = [
+            (block, position, condition, trials)
+            for block in range(blocks)
+            for position, condition in enumerate(
+                condition_order_for_block(block, protocol)
+            )
+        ]
+    else:
+        expected_phase_rows = []
+    observed_phase_rows = sorted(
+        (
+            phase.get("block"),
+            phase.get("position"),
+            phase.get("condition"),
+            len(phase.get("trials", [])),
+        )
+        for phase in phases
+    )
+    expected_samples_per_condition = blocks * 2 * trials
+    expected_blocks = list(range(blocks))
+    observed_complete_blocks = [item.get("block") for item in block_differences]
+    expected_pairs = {
+        (block, first_position, first_position + 1)
+        for block in range(blocks)
+        for first_position in (0, 2)
+    }
+    observed_pairs = {
+        (item.get("block"), *item.get("positions", [None, None]))
+        for item in adjacent_phase_pair_differences
+    }
+    effect_key = f"{RELEASE_GATE_PRIMARY_METRIC}_stock_minus_managed"
+
+    stock_primary = aggregate.get("stock", {}).get(RELEASE_GATE_PRIMARY_METRIC, {})
+    managed_primary = aggregate.get("managed", {}).get(RELEASE_GATE_PRIMARY_METRIC, {})
+    stock_median = stock_primary.get("median")
+    managed_median = managed_primary.get("median")
+    stock_p95 = stock_primary.get("p95_nearest_rank")
+    managed_p95 = managed_primary.get("p95_nearest_rank")
+
+    def less_than(left: Any, right: Any) -> bool:
+        return (
+            isinstance(left, (int, float))
+            and not isinstance(left, bool)
+            and isinstance(right, (int, float))
+            and not isinstance(right, bool)
+            and math.isfinite(left)
+            and math.isfinite(right)
+            and left < right
+        )
+
+    def positive_effects(items: list[dict[str, Any]], expected_count: int) -> bool:
+        values = [item.get(effect_key) for item in items]
+        return len(values) == expected_count and all(
+            isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(value)
+            and value > 0
+            for value in values
+        )
+
+    expectations = managed_candidate.get("expectations", {})
+    checks = {
+        "benchmark_complete": benchmark_status == "complete",
+        "cold_mirrored_configuration": cold_home and protocol == "mirrored",
+        "minimum_block_count": blocks >= RELEASE_GATE_MINIMUM_BLOCKS,
+        "minimum_trials_per_phase": trials >= RELEASE_GATE_MINIMUM_TRIALS_PER_PHASE,
+        "exact_managed_dll_expectation_provided": bool(
+            expectations.get("primary_dll_sha256")
+        ),
+        "exact_starting_theme_expectation_provided": bool(
+            expectations.get("starting_theme")
+        ),
+        "candidate_expectations_passed": managed_candidate.get(
+            "expectations_passed"
+        ) is True,
+        "zero_errors": not errors,
+        "restoration_verified": restoration.get("verified") is True,
+        "all_requested_phases_complete": observed_phase_rows == expected_phase_rows,
+        "stock_primary_sample_count_complete": stock_primary.get("count")
+        == expected_samples_per_condition,
+        "managed_primary_sample_count_complete": managed_primary.get("count")
+        == expected_samples_per_condition,
+        "all_requested_blocks_complete": observed_complete_blocks == expected_blocks,
+        "all_adjacent_pairs_complete": observed_pairs == expected_pairs
+        and len(adjacent_phase_pair_differences) == len(expected_pairs),
+        "managed_primary_median_below_stock": less_than(managed_median, stock_median),
+        "managed_primary_p95_below_stock": less_than(managed_p95, stock_p95),
+        "all_complete_block_primary_effects_positive": positive_effects(
+            block_differences, blocks
+        ),
+        "all_adjacent_pair_primary_effects_positive": positive_effects(
+            adjacent_phase_pair_differences, blocks * 2
+        ),
+    }
+    failed_checks = [name for name, passed in checks.items() if not passed]
+    return {
+        "enabled": True,
+        "status": "passing" if not failed_checks else "non_passing",
+        "passed": not failed_checks,
+        "requirements": requirements,
+        "expected": {
+            "phases": len(expected_phase_rows),
+            "complete_blocks": blocks,
+            "adjacent_pairs": blocks * 2,
+            "measured_samples_per_condition": expected_samples_per_condition,
+        },
+        "observed": {
+            "completed_phases": len(phases),
+            "complete_blocks": len(block_differences),
+            "adjacent_pairs": len(adjacent_phase_pair_differences),
+            "stock_primary_count": stock_primary.get("count", 0),
+            "managed_primary_count": managed_primary.get("count", 0),
+            "stock_primary_median_ms": stock_median,
+            "managed_primary_median_ms": managed_median,
+            "stock_primary_p95_nearest_rank_ms": stock_p95,
+            "managed_primary_p95_nearest_rank_ms": managed_p95,
+            "complete_block_primary_effects_ms": [
+                item.get(effect_key) for item in block_differences
+            ],
+            "adjacent_pair_primary_effects_ms": [
+                item.get(effect_key) for item in adjacent_phase_pair_differences
+            ],
+        },
+        "checks": checks,
+        "failed_checks": failed_checks,
+    }
+
+
 class RawJournal:
     """Append one fsynced JSON object at a time to private evidence."""
 
@@ -306,7 +529,15 @@ class RawJournal:
             "kind": kind,
             **payload,
         }
-        encoded = (json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+        encoded = (
+            json.dumps(
+                event,
+                sort_keys=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
+            + "\n"
+        ).encode("utf-8")
         view = memoryview(encoded)
         while view:
             written = os.write(self._fd, view)
@@ -880,12 +1111,22 @@ def parse_cold_home_trial(raw: str) -> dict[str, Any]:
         raise BenchmarkError("cold Home endpoint SwapFree exceeded SwapTotal")
     if values["BOOT_ID_START"] != values["BOOT_ID_END"]:
         raise BenchmarkError("boot ID changed during cold Home trial")
-    if return_wall < cold_wall_start or return_uptime < cold_uptime_start:
+    uptime_timestamps = (cold_uptime_start, return_uptime, uptime_end)
+    if not all(value.is_finite() for value in uptime_timestamps):
+        raise BenchmarkError("cold Home monotonic timestamp was malformed")
+    if return_uptime < cold_uptime_start:
         raise BenchmarkError("cold Home launcher return preceded its dispatch")
-    if wall_end < return_wall or uptime_end < return_uptime:
+    if uptime_end < return_uptime:
         raise BenchmarkError("cold Home endpoint preceded launcher return")
-    if wall_end < cold_wall_start or uptime_end < cold_uptime_start:
+    if uptime_end < cold_uptime_start:
         raise BenchmarkError("cold Home endpoint preceded its CSFS start dispatch")
+    wall_clock_order_valid = (
+        all(
+            value.is_finite()
+            for value in (cold_wall_start, return_wall, wall_end)
+        )
+        and cold_wall_start <= return_wall <= wall_end
+    )
     if not stop_polls or not stop_polls[-1]["matched"]:
         raise BenchmarkError("cold Home trial did not retain CSFS-stop evidence")
     if not opaque_polls or not opaque_polls[-1]["matched"]:
@@ -915,9 +1156,18 @@ def parse_cold_home_trial(raw: str) -> dict[str, Any]:
         "cold_start_return_uptime": values["COLD_START_RETURN_UPTIME"],
         "sole_opaque_wall": values["SOLE_OPAQUE_WALL"],
         "sole_opaque_uptime": values["SOLE_OPAQUE_UPTIME"],
-        "cold_start_to_opaque_wall_ms": milliseconds(wall_end, cold_wall_start),
+        "wall_clock_order_valid": wall_clock_order_valid,
+        "cold_start_to_opaque_wall_ms": (
+            milliseconds(wall_end, cold_wall_start)
+            if wall_clock_order_valid
+            else None
+        ),
         "cold_start_to_opaque_uptime_ms": milliseconds(uptime_end, cold_uptime_start),
-        "cold_start_dispatch_to_return_wall_ms": milliseconds(return_wall, cold_wall_start),
+        "cold_start_dispatch_to_return_wall_ms": (
+            milliseconds(return_wall, cold_wall_start)
+            if wall_clock_order_valid
+            else None
+        ),
         "cold_start_dispatch_to_return_uptime_ms": milliseconds(
             return_uptime, cold_uptime_start
         ),
@@ -1385,8 +1635,8 @@ while test "$i" -le "$poll_limit"; do
   sleep "$poll_seconds" || status poll_sleep_failed
 done
 test "$stopped" = 1 || status csfs_stop_timeout
-cold_start_uptime=$(uptime_now) || status uptime_failed
 cold_start_wall=$(wall_now) || status clock_failed
+cold_start_uptime=$(uptime_now) || status uptime_failed
 app_launcher -s com.samsung.tv.csfs -u 5001 entry_point cold_booting ICULoadDisable ICULoadDisable __K_BG_LAUNCH enable __K_EX_FORCE_BOOST enable >/dev/null 2>&1
 start_rc=$?
 return_uptime=$(uptime_now) || status uptime_failed
@@ -1398,10 +1648,10 @@ i=0
 opaque_ready=0
 while test "$i" -le "$poll_limit"; do
   if opaque_exact "$csfs_target"; then
-    wall=$(wall_now) || status clock_failed
-    uptime=$(uptime_now) || status uptime_failed
-    printf 'OPAQUE_POLL=%s|%s|%s|1\n' "$i" "$wall" "$uptime"
-    printf 'SOLE_OPAQUE_WALL=%s\nSOLE_OPAQUE_UPTIME=%s\n' "$wall" "$uptime"
+    opaque_uptime=$(uptime_now) || status uptime_failed
+    opaque_wall=$(wall_now) || status clock_failed
+    printf 'OPAQUE_POLL=%s|%s|%s|1\n' "$i" "$opaque_wall" "$opaque_uptime"
+    printf 'SOLE_OPAQUE_WALL=%s\nSOLE_OPAQUE_UPTIME=%s\n' "$opaque_wall" "$opaque_uptime"
     opaque_ready=1
     break
   else
@@ -1719,13 +1969,44 @@ def benchmark_status_command(manifest: dict[str, Any], existing_owner_state: boo
 def suspend_home_command(profile: dict[str, Any], scripts: dict[str, bytes]) -> str:
     rollback_hash = sha256_bytes(scripts["home-rollback.sh"])
     post_hash = sha256_bytes(scripts["home-postrollback.sh"])
+    themes = home._surface_themes(profile["bundle"])
+    theme_hashes = {
+        theme: sha256_bytes((theme + "\n").encode()) for theme in themes
+    }
+    theme_cases = "|".join(
+        f"{theme}:{theme_hashes[theme]}" for theme in themes
+    )
     return (
         home._surface_header()
         + home._runtime_functions()
         + home._mutation_context()
         + home._parent_guard(profile)
         + home._validate_script_lines(profile)
-        + f'''run_checked "$p/home-rollback.sh" {rollback_hash} "$mutation_token"
+        + f'''test -d "$p"; test ! -L "$p"
+metadata_matches "$p" 0 0 755 User::Home
+regular "$data/frame-home-theme"
+retained_theme=$(cat "$data/frame-home-theme")
+retained_theme_sha256=$(digest "$data/frame-home-theme")
+case "$retained_theme:$retained_theme_sha256" in {theme_cases}) ;; *) exit 78 ;; esac
+retained_theme_temporary="$p/.benchmark-theme.next"
+absent "$retained_theme_temporary"
+temporary=$retained_theme_temporary
+(umask 077; printf '%s\\n' "$retained_theme" > "$temporary")
+regular "$temporary"
+chown 0:0 "$temporary"
+chmod 600 "$temporary"
+chsmack -a User::Home "$temporary"
+metadata_matches "$temporary" 0 0 600 User::Home
+test "$(digest "$temporary")" = "$retained_theme_sha256"
+test ! -L "$p/theme"
+if test -e "$p/theme"; then regular "$p/theme"; fi
+mv -T "$temporary" "$p/theme"
+temporary=
+regular "$p/theme"
+metadata_matches "$p/theme" 0 0 600 User::Home
+test "$(digest "$p/theme")" = "$retained_theme_sha256"
+test "$(cat "$p/theme")" = "$retained_theme"
+run_checked "$p/home-rollback.sh" {rollback_hash} "$mutation_token"
 run_checked "$p/home-postrollback.sh" {post_hash}
 test -d "$p" && test ! -L "$p"
 printf 'BENCHMARK_HOME_STATE=stock\n'
@@ -1735,13 +2016,54 @@ printf 'BENCHMARK_HOME_STATE=stock\n'
 
 def resume_home_command(profile: dict[str, Any], scripts: dict[str, bytes]) -> str:
     apply_hash = sha256_bytes(scripts["home-apply.sh"])
+    themes = home._surface_themes(profile["bundle"])
+    theme_hashes = {
+        theme: sha256_bytes((theme + "\n").encode()) for theme in themes
+    }
+    theme_cases = "|".join(
+        f"{theme}:{theme_hashes[theme]}" for theme in themes
+    )
+    original_theme = profile["originals"]["frame-home-theme"]
+    if original_theme is None:
+        stock_theme_guard = 'absent "$data/frame-home-theme"'
+    else:
+        stock_theme_guard = (
+            'regular "$data/frame-home-theme" &&\n'
+            '    test "$(digest "$data/frame-home-theme")" = '
+            f'{original_theme["sha256"]} &&\n'
+            '    metadata_matches "$data/frame-home-theme" '
+            f'{original_theme["uid"]} {original_theme["gid"]} '
+            f'{original_theme["mode"]} {shlex.quote(original_theme["label"])}'
+        )
+    resumable_theme_guard = f'''resume_theme_matches() {{
+  if {stock_theme_guard}; then
+    return 0
+  fi
+  regular "$data/frame-home-theme" &&
+  metadata_matches "$data/frame-home-theme" 5001 1051 660 {home.CSFS_LABEL} &&
+  test "$(digest "$data/frame-home-theme")" = "$retained_theme_sha256" &&
+  test "$(cat "$data/frame-home-theme")" = "$retained_theme"
+}}
+'''
     return (
         home._surface_header()
         + home._runtime_functions()
         + home._mutation_context()
         + home._parent_guard(profile)
         + home._validate_script_lines(profile)
-        + f'''run_checked "$p/home-apply.sh" {apply_hash} "$mutation_token"
+        + f'''regular "$p/theme"
+retained_theme=$(cat "$p/theme")
+retained_theme_sha256=$(digest "$p/theme")
+case "$retained_theme:$retained_theme_sha256" in {theme_cases}) ;; *) exit 78 ;; esac
+metadata_matches "$p/theme" 0 0 600 User::Home
+{resumable_theme_guard}resume_theme_matches
+quiesce
+resume_theme_matches
+publish "$p/theme" "$data/frame-home-theme" 5001 1051 660 {home.CSFS_LABEL}
+regular "$data/frame-home-theme"
+test "$(digest "$data/frame-home-theme")" = "$retained_theme_sha256"
+test "$(cat "$data/frame-home-theme")" = "$retained_theme"
+run_checked "$p/home-apply.sh" {apply_hash} "$mutation_token"
 '''
         + home._parent_guard(profile)
         + home._active_checks()
@@ -1799,6 +2121,8 @@ class BenchmarkRun:
         self.profile: dict[str, Any] | None = None
         self.scripts: dict[str, bytes] | None = None
         self.starting_theme: str | None = None
+        self.managed_candidate: dict[str, Any] = {}
+        self.candidate_verified = False
         self.boot_id: str | None = None
         self.trace_original: str | None = None
         self.local_evidence: dict[str, dict[str, Any]] = {}
@@ -2014,6 +2338,36 @@ class BenchmarkRun:
         self.profile, self.scripts = retained_scripts(
             self.read_only_transport("setup retained Home manifest and scripts")
         )
+        self.managed_candidate = managed_candidate_attestation(
+            self.profile["bundle"],
+            self.starting_theme,
+            getattr(self.options, "expected_managed_dll_sha256", None),
+            getattr(self.options, "expected_starting_theme", None),
+        )
+        self.target["managed_candidate"] = self.managed_candidate
+        self.journal.append(
+            "managed_candidate_attestation", **self.managed_candidate
+        )
+        if not self.managed_candidate["expectations_passed"]:
+            mismatches = []
+            if not self.managed_candidate["expectation_checks"][
+                "managed_dll_sha256"
+            ]:
+                mismatches.append(
+                    f"{MANAGED_PRIMARY_DLL} SHA-256 expected "
+                    f"{self.managed_candidate['expectations']['primary_dll_sha256']} "
+                    f"but observed {self.managed_candidate['primary_dll_sha256']}"
+                )
+            if not self.managed_candidate["expectation_checks"]["starting_theme"]:
+                mismatches.append(
+                    "starting theme expected "
+                    f"{self.managed_candidate['expectations']['starting_theme']} "
+                    f"but observed {self.managed_candidate['starting_theme']}"
+                )
+            raise BenchmarkError(
+                "managed Home candidate expectation failed: " + ", ".join(mismatches)
+            )
+        self.candidate_verified = True
         remote_manifest_bytes = home._manifest_bytes(self.profile)
         self.target["remote_surface_manifest_sha256"] = sha256_bytes(remote_manifest_bytes)
         self.target["retained_script_sha256"] = {
@@ -2047,6 +2401,7 @@ class BenchmarkRun:
             "run_attestation",
             target=self.target,
             starting_theme=self.starting_theme,
+            managed_candidate=self.managed_candidate,
             home_state=state_name,
             root_preflight_output=proof,
             debloat_attestation_output=status,
@@ -2404,7 +2759,13 @@ class BenchmarkRun:
         condition: str,
         required_before_state: str | None = None,
     ) -> None:
-        transition_options: dict[str, Any] = {"force_script": True}
+        expected_state = "managed" if condition == "managed" else "recoverable"
+        transition_options: dict[str, Any] = {
+            "force_script": (
+                required_before_state is None
+                or required_before_state != expected_state
+            )
+        }
         if required_before_state is not None:
             transition_options["required_before_state"] = required_before_state
         self.transition(
@@ -2560,7 +2921,11 @@ class BenchmarkRun:
                 self.journal.append("trace_restoration", raw_output=raw)
             except BaseException as exc:
                 failures.append(f"trace restoration: {type(exc).__name__}: {exc}")
-        if self.transport is not None and getattr(self.options, "cold_home", False):
+        if (
+            self.transport is not None
+            and getattr(self, "candidate_verified", True)
+            and getattr(self.options, "cold_home", False)
+        ):
             try:
                 raw = self.transport.run(
                     cold_home_recovery_command(
@@ -2594,6 +2959,7 @@ class BenchmarkRun:
                 failures.append(f"cold CSFS recovery: {type(exc).__name__}: {exc}")
         if (
             self.transport is not None
+            and getattr(self, "candidate_verified", True)
             and self.starting_theme is not None
             and self.profile is not None
             and self.scripts is not None
@@ -2690,6 +3056,17 @@ class BenchmarkRun:
 
     def summary(self, status: str) -> dict[str, Any]:
         cold_home = getattr(self.options, "cold_home", False)
+
+        def metric_median(values: Iterable[Any]) -> float | None:
+            available = [
+                value
+                for value in values
+                if isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and math.isfinite(value)
+            ]
+            return statistics.median(available) if available else None
+
         by_condition: dict[str, dict[str, list[float]]] = {
             condition: {
                 "cold_start_to_opaque_wall_ms": [],
@@ -2724,15 +3101,20 @@ class BenchmarkRun:
         for phase in self.phases:
             bucket = by_condition[phase["condition"]]
             for trial in phase["trials"]:
-                if "cold_start_to_opaque_wall_ms" in trial["home"]:
-                    bucket["cold_start_to_opaque_wall_ms"].append(
-                        trial["home"]["cold_start_to_opaque_wall_ms"]
-                    )
+                if "cold_start_to_opaque_uptime_ms" in trial["home"]:
+                    for metric in (
+                        "cold_start_to_opaque_wall_ms",
+                        "cold_start_dispatch_to_return_wall_ms",
+                    ):
+                        value = trial["home"].get(metric)
+                        if (
+                            isinstance(value, (int, float))
+                            and not isinstance(value, bool)
+                            and math.isfinite(value)
+                        ):
+                            bucket[metric].append(value)
                     bucket["cold_start_to_opaque_uptime_ms"].append(
                         trial["home"]["cold_start_to_opaque_uptime_ms"]
-                    )
-                    bucket["cold_start_dispatch_to_return_wall_ms"].append(
-                        trial["home"]["cold_start_dispatch_to_return_wall_ms"]
                     )
                     bucket["cold_start_dispatch_to_return_uptime_ms"].append(
                         trial["home"]["cold_start_dispatch_to_return_uptime_ms"]
@@ -2813,6 +3195,8 @@ class BenchmarkRun:
             item: dict[str, Any] = {"block": block}
             if cold_home:
                 compared_metrics = [
+                    ("cold_start_to_opaque_uptime_ms", "home"),
+                    ("cold_start_dispatch_to_return_uptime_ms", "home"),
                     ("cold_start_to_opaque_wall_ms", "home"),
                     ("cold_start_dispatch_to_return_wall_ms", "home"),
                 ]
@@ -2822,28 +3206,37 @@ class BenchmarkRun:
                     ("client_key_up_to_first_hwc_commit_ms", "direction")
                 )
             for metric, source in compared_metrics:
-                medians: dict[str, float] = {}
+                medians: dict[str, float | None] = {}
                 for condition in ("stock", "managed"):
                     values = [
-                        trial[source][metric]
+                        trial[source].get(metric)
                         for phase in block_phases
                         if phase["condition"] == condition
                         for trial in phase["trials"]
                     ]
-                    medians[condition] = statistics.median(values)
-                item[f"{metric}_stock_minus_managed"] = medians["stock"] - medians["managed"]
+                    medians[condition] = metric_median(values)
+                stock_median = medians["stock"]
+                managed_median = medians["managed"]
+                item[f"{metric}_stock_minus_managed"] = (
+                    stock_median - managed_median
+                    if stock_median is not None and managed_median is not None
+                    else None
+                )
             block_differences.append(item)
             if cold_home and self.options.protocol == "mirrored":
                 for first_position in (0, 2):
                     pair_phases = block_phases[first_position : first_position + 2]
                     pair_metrics = (
+                        "cold_start_to_opaque_uptime_ms",
+                        "cold_start_dispatch_to_return_uptime_ms",
                         "cold_start_to_opaque_wall_ms",
                         "cold_start_dispatch_to_return_wall_ms",
                     )
                     phase_medians = {
                         phase["condition"]: {
-                            metric: statistics.median(
-                                trial["home"][metric] for trial in phase["trials"]
+                            metric: metric_median(
+                                trial["home"].get(metric)
+                                for trial in phase["trials"]
                             )
                             for metric in pair_metrics
                         }
@@ -2856,9 +3249,13 @@ class BenchmarkRun:
                         "phase_medians_ms": phase_medians,
                     }
                     for metric in pair_metrics:
+                        stock_median = phase_medians["stock"][metric]
+                        managed_median = phase_medians["managed"][metric]
                         pair_item[f"{metric}_stock_minus_managed"] = (
-                            phase_medians["stock"][metric]
-                            - phase_medians["managed"][metric]
+                            stock_median - managed_median
+                            if stock_median is not None
+                            and managed_median is not None
+                            else None
                         )
                     adjacent_phase_pair_differences.append(pair_item)
         if cold_home:
@@ -2906,13 +3303,30 @@ class BenchmarkRun:
         if cold_home:
             interpretation_limits.insert(
                 3,
-                "Cold mode measures renderer start dispatch to the first observed sole-opaque CSFS window and secondarily to successful app_launcher return; it does not inject input or report directional or process-interval metrics.",
+                "Cold mode uses monotonic TV uptime from renderer start dispatch to the first observed sole-opaque CSFS window as its primary timing; wall-clock timings remain diagnostics, and successful app_launcher return is secondary.",
             )
         else:
             interpretation_limits[3:3] = [
                 "Directional timing ends at the first exact HWC commit after the CSFS key-up; it is a compositor response bound.",
                 f"CPU and fault intervals include the enforced {MINIMUM_TLS_COMMAND_GAP_S:.2f}-second host gaps between TLS commands; TV-side latency metrics do not.",
             ]
+        managed_candidate = getattr(
+            self,
+            "managed_candidate",
+            self.target.get("managed_candidate", {}),
+        )
+        release_gate = release_gate_report(
+            bool(getattr(self.options, "release_gate", False)),
+            status,
+            self.options,
+            aggregate,
+            self.phases,
+            block_differences,
+            adjacent_phase_pair_differences,
+            managed_candidate,
+            self.restoration,
+            self.errors,
+        )
         return {
             "schema": SCHEMA,
             "run_id": self.journal.run_id,
@@ -2921,17 +3335,26 @@ class BenchmarkRun:
             "raw_jsonl": str(self.raw_path),
             "summary_json": str(self.summary_path),
             "target": self.target,
+            "managed_candidate": managed_candidate,
             "design": {
                 "trial_mode": "cold_renderer_restart" if cold_home else "source_reset_full",
                 "primary_metric": (
-                    "cold_start_to_opaque_wall_ms"
+                    "cold_start_to_opaque_uptime_ms"
                     if cold_home
                     else "home_to_opaque_wall_ms"
                 ),
                 "secondary_metric": (
-                    "cold_start_dispatch_to_return_wall_ms"
+                    "cold_start_dispatch_to_return_uptime_ms"
                     if cold_home
                     else "client_key_up_to_first_hwc_commit_ms"
+                ),
+                "wall_clock_diagnostic_metrics": (
+                    [
+                        "cold_start_to_opaque_wall_ms",
+                        "cold_start_dispatch_to_return_wall_ms",
+                    ]
+                    if cold_home
+                    else ["home_to_opaque_wall_ms"]
                 ),
                 "protocol": self.options.protocol,
                 "condition_A": "stock Home surface with the managed bundle retained",
@@ -2965,6 +3388,7 @@ class BenchmarkRun:
             "phase_process_identity": phase_process_identity,
             "restoration": self.restoration,
             "errors": self.errors,
+            "release_gate": release_gate,
             "interpretation_limits": interpretation_limits,
         }
 
@@ -3008,17 +3432,56 @@ def prepare_output(directory: Path) -> tuple[str, Path, Path]:
 
 
 def write_summary_exclusive(path: Path, summary: dict[str, Any]) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as stream:
-        json.dump(summary, stream, indent=2, sort_keys=True)
-        stream.write("\n")
-        stream.flush()
-        os.fsync(stream.fileno())
+    encoded = (
+        json.dumps(summary, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    ).encode("utf-8")
+    temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    fd: int | None = None
+    try:
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        view = memoryview(encoded)
+        while view:
+            written = os.write(fd, view)
+            if written <= 0:
+                raise OSError("summary write made no progress")
+            view = view[written:]
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        os.link(temporary, path)
+    finally:
+        if fd is not None:
+            os.close(fd)
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+    directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    directory_fd = os.open(path.parent, directory_flags)
+    try:
+        os.fsync(directory_fd)
+    finally:
+        os.close(directory_fd)
 
 
 def validate_args(args: argparse.Namespace) -> Options:
     if args.protocol not in PROTOCOLS:
         raise BenchmarkError(f"--protocol must be one of: {', '.join(PROTOCOLS)}")
+    expected_managed_dll_sha256 = args.expect_managed_dll_sha256
+    if expected_managed_dll_sha256 is not None:
+        expected_managed_dll_sha256 = expected_managed_dll_sha256.lower()
+        if re.fullmatch(r"[0-9a-f]{64}", expected_managed_dll_sha256) is None:
+            raise BenchmarkError(
+                "--expect-managed-dll-sha256 must be exactly 64 hexadecimal characters"
+            )
+    expected_starting_theme = args.expect_starting_theme
+    if (
+        expected_starting_theme is not None
+        and expected_starting_theme not in home.THEMES
+    ):
+        raise BenchmarkError(
+            "--expect-starting-theme must be one of: " + ", ".join(home.THEMES)
+        )
     if not 1 <= args.blocks <= 10:
         raise BenchmarkError("--blocks must be between 1 and 10")
     if args.cold_home:
@@ -3034,6 +3497,25 @@ def validate_args(args: argparse.Namespace) -> Options:
         raise BenchmarkError("--trials must be an even number between 2 and 20")
     if not 1 <= args.warmups <= 10:
         raise BenchmarkError("--warmups must be between 1 and 10")
+    if args.release_gate:
+        if not args.cold_home or args.protocol != "mirrored":
+            raise BenchmarkError(
+                "--release-gate requires --cold-home --protocol mirrored"
+            )
+        if args.blocks < RELEASE_GATE_MINIMUM_BLOCKS:
+            raise BenchmarkError(
+                f"--release-gate requires at least {RELEASE_GATE_MINIMUM_BLOCKS} blocks"
+            )
+        if args.trials < RELEASE_GATE_MINIMUM_TRIALS_PER_PHASE:
+            raise BenchmarkError(
+                "--release-gate requires at least "
+                f"{RELEASE_GATE_MINIMUM_TRIALS_PER_PHASE} measured trials per phase"
+            )
+        if expected_managed_dll_sha256 is None or expected_starting_theme is None:
+            raise BenchmarkError(
+                "--release-gate requires --expect-managed-dll-sha256 and "
+                "--expect-starting-theme"
+            )
     if not 10 <= args.poll_ms <= 250:
         raise BenchmarkError("--poll-ms must be between 10 and 250")
     if not args.opaque_timeout.is_finite() or not Decimal("0.5") <= args.opaque_timeout <= Decimal("10"):
@@ -3087,6 +3569,9 @@ def validate_args(args: argparse.Namespace) -> Options:
         settle_s=args.settle,
         transport_timeout_s=args.timeout,
         cold_home=args.cold_home,
+        expected_managed_dll_sha256=expected_managed_dll_sha256,
+        expected_starting_theme=expected_starting_theme,
+        release_gate=args.release_gate,
     )
 
 
@@ -3124,6 +3609,19 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="cold CSFS renderer restart trials; paired uses one block and mirrored supports multiple blocks",
     )
+    parser.add_argument(
+        "--expect-managed-dll-sha256",
+        help=f"refuse before benchmarking unless the managed {MANAGED_PRIMARY_DLL} has this SHA-256",
+    )
+    parser.add_argument(
+        "--expect-starting-theme",
+        help="refuse before benchmarking unless managed Home starts with this exact theme",
+    )
+    parser.add_argument(
+        "--release-gate",
+        action="store_true",
+        help="exit nonzero unless a publication-strength cold mirrored result passes",
+    )
     parser.add_argument("--poll-ms", type=int, default=25, help="fixed opaque-predicate sleep between polls")
     parser.add_argument("--opaque-timeout", type=Decimal, default=Decimal("6"), help="endpoint timeout in seconds")
     parser.add_argument(
@@ -3156,6 +3654,14 @@ def print_plan(options: Options) -> None:
         else "installer journal-backed state"
     )
     print(f"  1. Lock and validate {state_description}, target identity, root transport, boot ID and managed Home.")
+    expected_dll = getattr(options, "expected_managed_dll_sha256", None)
+    expected_theme = getattr(options, "expected_starting_theme", None)
+    if expected_dll is not None or expected_theme is not None:
+        print(
+            "     Refuse before benchmarking unless the managed candidate matches "
+            f"DLL SHA-256 {expected_dll or '(not constrained)'} and starting theme "
+            f"{expected_theme or '(not constrained)'}."
+        )
     if cold_home:
         print("  2. Require the public API PowerState to be on; directional tracing is not used.")
     else:
@@ -3174,6 +3680,12 @@ def print_plan(options: Options) -> None:
     print("  7. Restore managed Home, the starting theme, tracing_on, and disabled key trace logging in a finalizer.")
     print(f"  8. Keep at least {MINIMUM_TLS_COMMAND_GAP_S:.2f}s between TLS commands without retrying mutations or measurements.")
     print(f"  9. Append private JSONL and write one summary JSON under {options.output_directory}.")
+    if getattr(options, "release_gate", False):
+        print(
+            "     Enforce the opt-in release gate: complete cold mirrored evidence, "
+            "verified restoration, zero errors, managed aggregate median and p95 below "
+            "stock, and positive primary effects in every block and adjacent pair."
+        )
     print("PRIVATE EVIDENCE: output contains device identity, process details, and raw system counters; keep it access-controlled.")
     print("--execute is required before any TV connection or output file is created.")
 
@@ -3202,6 +3714,13 @@ def execute(options: Options) -> int:
             "settle_s": decimal_text(options.settle_s),
             "transport_timeout_s": options.transport_timeout_s,
             "cold_home": options.cold_home,
+            "expected_managed_dll_sha256": getattr(
+                options, "expected_managed_dll_sha256", None
+            ),
+            "expected_starting_theme": getattr(
+                options, "expected_starting_theme", None
+            ),
+            "release_gate": bool(getattr(options, "release_gate", False)),
             "minimum_tls_command_gap_s": MINIMUM_TLS_COMMAND_GAP_S,
             "read_only_maximum_attempts_per_command": READ_ONLY_MAX_ATTEMPTS,
             "read_only_retry_delays_s": list(READ_ONLY_RETRY_DELAYS_S),
@@ -3218,9 +3737,18 @@ def execute(options: Options) -> int:
             runner.record_error("restoration", exc)
     status = "complete" if primary_error is None and restoration_error is None else "failed"
     summary = runner.summary(status)
+    release_gate_failed = (
+        summary["release_gate"]["enabled"]
+        and summary["release_gate"]["passed"] is not True
+    )
     try:
-        journal.append("run_finished", status=status, summary_path=str(summary_path))
         write_summary_exclusive(summary_path, summary)
+        journal.append(
+            "run_finished",
+            status=status,
+            summary_path=str(summary_path),
+            release_gate=summary["release_gate"],
+        )
     finally:
         journal.close()
     print(f"Summary: {summary_path}")
@@ -3231,7 +3759,10 @@ def execute(options: Options) -> int:
             f"home-benchmark restoration: {type(restoration_error).__name__}: {restoration_error}",
             file=sys.stderr,
         )
-    return 0 if status == "complete" else 1
+    if release_gate_failed and primary_error is None and restoration_error is None:
+        failed = ", ".join(summary["release_gate"]["failed_checks"])
+        print(f"home-benchmark release gate: non-passing: {failed}", file=sys.stderr)
+    return 0 if status == "complete" and not release_gate_failed else 1
 
 
 def main(argv: list[str] | None = None) -> int:

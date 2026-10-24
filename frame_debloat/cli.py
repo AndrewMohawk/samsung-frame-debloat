@@ -1088,8 +1088,8 @@ def build_parser() -> argparse.ArgumentParser:
     uninstall.add_argument("--state-root", type=Path)
     uninstall.add_argument("--execute", action="store_true", help="perform the verified root teardown")
     theme = sub.add_parser(
-        "theme", help="switch the managed Home between Gallery and Cinema layouts",
-        description="Switch the managed Home between Gallery and Cinema layouts and artwork.",
+        "theme", help="switch the managed Home among Gallery, Cinema, and Launcher layouts",
+        description="Switch the managed Home among Gallery, Cinema, and Launcher layouts and artwork.",
     )
     theme.add_argument("--tv", required=True, help="use locally generated mTLS credentials for this private IPv4")
     theme.add_argument("--state-root", type=Path)

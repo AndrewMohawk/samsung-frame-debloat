@@ -32,10 +32,19 @@ def previous_profile():
     return home._validate_profile(profile, home.PREVIOUS_SURFACE_HASHES)
 
 
+def former_profile():
+    return home._rebundle_profile(previous_profile(), home.FORMER_PREVIOUS_SURFACE_HASHES)
+
+
+def exact_manifest_bytes(profile):
+    return (json.dumps(profile, sort_keys=True) + "\n").encode()
+
+
 class SurfaceTransport:
-    def __init__(self, profile=None, state="managed"):
+    def __init__(self, profile=None, state="managed", format="surface"):
         self.profile = profile or sample_profile()
         self.state = state
+        self.format = format
         self.calls = []
         self.live_theme = "gallery"
 
@@ -45,7 +54,7 @@ class SurfaceTransport:
             token = command.split("HOME_MUTATION=", 1)[1].split("\\n", 1)[0]
             return f"HOME_MUTATION={token}\n"
         if "HOME_FORMAT=surface" in command:
-            return "HOME_FORMAT=surface\n"
+            return f"HOME_FORMAT={self.format}\n"
         if "base64 " + home.PERSISTENT + "/manifest.json" in command:
             return base64.b64encode(home._manifest_bytes(self.profile)).decode()
         if "HOME_STATE=managed" in command:
@@ -56,8 +65,12 @@ class SurfaceTransport:
             return "HOME_THEME=cinema\n"
         if "HOME_THEME=gallery" in command:
             return "HOME_THEME=gallery\n"
+        if "HOME_THEME=launcher" in command:
+            return "HOME_THEME=launcher\n"
         if "Home surface postconditions verified" in command:
             return "Home surface postconditions verified\n"
+        if "Home upgrade reconciliation verified" in command:
+            return "Home upgrade reconciliation verified\n"
         if "Home surface rolled back" in command:
             return "Home surface rolled back\n"
         if "Home surface preflight verified" in command:
@@ -286,7 +299,7 @@ def prepare_upgrade_stage(box, root, name="upgrade-stage"):
 class HomeSurfaceTests(unittest.TestCase):
     def test_bundle_release_hash_and_no_dotnet(self):
         self.assertEqual(set(home.surface_assets()), set(home.SURFACE_HASHES))
-        self.assertEqual(home.SURFACE_HASHES["ViewPluginPageFrameSurface.dll"], "644231addf148e6a7bf503dcfbe59695dcaa598aedb1c89a21c09b2c046be6fe")
+        self.assertEqual(home.SURFACE_HASHES["ViewPluginPageFrameSurface.dll"], "e1febec073c31faa71626ac75b2875a9ce83aea7edef337ebd9e274af422cbc2")
         with mock.patch("subprocess.run", side_effect=AssertionError("no host runtime needed")):
             self.assertEqual(home.preflight_host("/missing/dotnet"), "")
 
@@ -300,15 +313,31 @@ class HomeSurfaceTests(unittest.TestCase):
         profile = previous_profile()
         scripts = home._script_payloads(profile)
         self.assertEqual(home._sha(scripts["home-apply.sh"]),
-                         "ec3851e4a6ecda2257515a1660088c4a33b7bbea88de83c540db70a78703c8fd")
+                         "8e2ffa7e993ea3ed412f14ec88198070c0c835f02fd2827fbd0ef9949ce39f17")
         self.assertEqual(home._sha(scripts["home-rollback.sh"]),
-                         "e10104e29d3ebf5859ebe48310b58ac9ee6d5d17d57d9e51f052ca78c7dbf3bb")
+                         "5dc305a6ad7b5b2883b18f486ffe3fa9225f2215a59f3e4c13c92b70de3ce347")
         self.assertEqual(home._sha(scripts["home-postrollback.sh"]),
                          "def0959ab5860b7977a510148bf33e0c7314fca3b1ee82dfaf958e1bf4801b18")
         drifted = json.loads(json.dumps(profile))
         drifted["bundle"]["live-tv.png"] = "0" * 64
         with self.assertRaisesRegex(home.HomeError, "does not match this release"):
             home._parse_manifest(json.dumps(drifted).encode())
+
+        self.assertEqual(home.PREVIOUS_SURFACE_THEMES, ("gallery", "cinema"))
+        self.assertEqual(home.THEMES, ("gallery", "cinema", "launcher"))
+        for data in scripts.values():
+            self.assertNotIn("gallery|cinema|launcher", data.decode())
+            self.assertNotIn(home._sha(b"launcher\n"), data.decode())
+        for name, digest in home.FORMER_PREVIOUS_SURFACE_HASHES.items():
+            if name != "ViewPluginPageFrameSurface.dll":
+                self.assertIn(digest, scripts["home-apply.sh"].decode())
+                self.assertIn(digest, scripts["home-rollback.sh"].decode())
+
+        former_scripts = home._former_script_payloads(former_profile())
+        self.assertEqual(home._sha(former_scripts["home-apply.sh"]),
+                         "ec3851e4a6ecda2257515a1660088c4a33b7bbea88de83c540db70a78703c8fd")
+        self.assertEqual(home._sha(former_scripts["home-rollback.sh"]),
+                         "e10104e29d3ebf5859ebe48310b58ac9ee6d5d17d57d9e51f052ca78c7dbf3bb")
 
     def test_predecessor_inspect_theme_and_rollback_pin_its_retained_scripts(self):
         profile = previous_profile()
@@ -331,6 +360,12 @@ class HomeSurfaceTests(unittest.TestCase):
         self.assertIn(f'run_checked "$p/home-rollback.sh" {home._sha(scripts["home-rollback.sh"])}', rollback)
         self.assertIn(f'run_checked "$p/home-postrollback.sh" {home._sha(scripts["home-postrollback.sh"])}', rollback)
 
+        with mock.patch.object(home, "write_remote_file") as write, self.assertRaisesRegex(
+                home.HomeError, "not supported by the installed bundle"):
+            home.set_home_theme(transport, "launcher")
+        write.assert_not_called()
+        self.assertFalse(any("mutation_acquire " in call for call in transport.calls[-3:]))
+
     def test_predecessor_preparation_builds_guarded_current_upgrade(self):
         predecessor = previous_profile()
         with tempfile.TemporaryDirectory() as temporary:
@@ -343,7 +378,8 @@ class HomeSurfaceTests(unittest.TestCase):
                 home.install_prepared_home(transport, directory)
 
             setup = next(call for call in transport.calls if ".mutation-running" in call and "mkdir -m 700" in call)
-            self.assertIn("test -d " + home.PERSISTENT, setup)
+            self.assertIn("p=" + home.PERSISTENT, setup)
+            self.assertIn('test -d "$p"', setup)
             action = next(call for call in transport.calls if "old_moved=0" in call)
             self.assertIn(home._sha(home._manifest_bytes(predecessor)), action)
             self.assertIn(home.PREVIOUS_SURFACE_HASHES["ViewPluginPageFrameSurface.dll"], action)
@@ -358,14 +394,152 @@ class HomeSurfaceTests(unittest.TestCase):
                 call.args[2] for call in upload.call_args_list if call.args[1].endswith("/manifest.json")
             )
             self.assertEqual(home._parse_manifest(uploaded_manifest)["bundle"], home.SURFACE_HASHES)
+            self.assertEqual(
+                home._parse_manifest(home._prepared_surface_manifest(directory).read_bytes()),
+                home._current_profile(predecessor),
+            )
             self.assertTrue(json.loads((directory / "home-stage.json").read_text())["committed"])
+
+    def test_predecessor_local_current_remote_reconciles_manifest_then_journal(self):
+        predecessor = previous_profile()
+        current = home._current_profile(predecessor)
+        stage = "/opt/frame-debloat-home-stage-0123456789ab"
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            manifest = home._prepared_surface_manifest(directory)
+            manifest.parent.mkdir()
+            manifest.write_bytes(home._manifest_bytes(predecessor))
+            home._home_stage_journal(directory, stage, False)
+            transport = SurfaceTransport(current)
+            order = []
+            replace_manifest = home._replace_prepared_surface_manifest
+            write_journal = home._home_stage_journal
+
+            def replace(*args):
+                order.append("manifest")
+                return replace_manifest(*args)
+
+            def journal(*args):
+                if args[2]:
+                    order.append("journal")
+                return write_journal(*args)
+
+            with mock.patch.object(home, "_replace_prepared_surface_manifest", side_effect=replace), \
+                    mock.patch.object(home, "_home_stage_journal", side_effect=journal), \
+                    mock.patch.object(home, "write_remote_file") as upload:
+                home.install_prepared_home(transport, directory)
+
+            self.assertEqual(order, ["manifest", "journal"])
+            self.assertEqual(home._parse_manifest(manifest.read_bytes()), current)
+            self.assertTrue(json.loads((directory / "home-stage.json").read_text())["committed"])
+            upload.assert_not_called()
+            self.assertTrue(any("HOME_STATE=managed" in call for call in transport.calls))
+            self.assertTrue(any("HOME_MUTATION=" in call for call in transport.calls))
+            reconciliation = next(
+                call for call in transport.calls if "Home upgrade reconciliation verified" in call
+            )
+            self.assertIn(stage + ".previous", reconciliation)
+            self.assertIn(home._sha(home._manifest_bytes(predecessor)), reconciliation)
+
+    def test_former_upgrade_local_state_reconciles_only_exact_remote_predecessor(self):
+        former = former_profile()
+        predecessor = home._rebundle_profile(former, home.PREVIOUS_SURFACE_HASHES)
+        stage = "/opt/frame-debloat-home-stage-0123456789ab"
+        raw = exact_manifest_bytes(former)
+        with self.assertRaisesRegex(home.HomeError, "does not match this release"):
+            home._parse_manifest(raw)
+        self.assertEqual(home._parse_prepared_manifest(raw), former)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            manifest = home._prepared_surface_manifest(directory)
+            manifest.parent.mkdir()
+            manifest.write_bytes(raw)
+            home._home_stage_journal(directory, stage, True)
+            transport = SurfaceTransport(predecessor)
+
+            with mock.patch.object(home, "write_remote_file") as upload:
+                home.install_prepared_home(transport, directory)
+
+            self.assertEqual(home._parse_manifest(manifest.read_bytes()), predecessor)
+            self.assertTrue(json.loads((directory / "home-stage.json").read_text())["committed"])
+            upload.assert_not_called()
+            self.assertFalse(any("old_moved=0" in call for call in transport.calls))
+            reconciliation = next(
+                call for call in transport.calls if "Home upgrade reconciliation verified" in call
+            )
+            self.assertIn(stage + ".previous", reconciliation)
+            self.assertIn(home.FORMER_PREVIOUS_SURFACE_HASHES["ViewPluginPageFrameSurface.dll"],
+                          reconciliation)
+            for data in home._former_script_payloads(former).values():
+                self.assertIn(home._sha(data), reconciliation)
+
+        drifted = json.loads(json.dumps(former))
+        drifted["bundle"]["live-tv.png"] = "0" * 64
+        with self.assertRaisesRegex(home.HomeError, "does not match this release"):
+            home._parse_prepared_manifest(exact_manifest_bytes(drifted))
+
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            manifest = home._prepared_surface_manifest(directory)
+            manifest.parent.mkdir()
+            manifest.write_bytes(raw)
+            transport = SurfaceTransport(sample_profile())
+            with self.assertRaisesRegex(home.HomeError, "exact managed predecessor"):
+                home.install_prepared_home(transport, directory)
+            self.assertEqual(manifest.read_bytes(), raw)
+            self.assertFalse(any("HOME_MUTATION=" in call for call in transport.calls))
+
+    def test_current_local_current_remote_is_idempotent_and_finishes_journal(self):
+        current = sample_profile()
+        stage = "/opt/frame-debloat-home-stage-0123456789ab"
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            manifest = home._prepared_surface_manifest(directory)
+            manifest.parent.mkdir()
+            manifest.write_bytes(home._manifest_bytes(current))
+            home._home_stage_journal(directory, stage, False)
+            transport = SurfaceTransport(current)
+
+            with mock.patch.object(home, "_replace_prepared_surface_manifest") as replace, \
+                    mock.patch.object(home, "write_remote_file") as upload:
+                home.install_prepared_home(transport, directory)
+
+            replace.assert_not_called()
+            upload.assert_not_called()
+            self.assertEqual(home._parse_manifest(manifest.read_bytes()), current)
+            self.assertTrue(json.loads((directory / "home-stage.json").read_text())["committed"])
+            self.assertTrue(any("HOME_MUTATION=" in call for call in transport.calls))
+
+    def test_reconciliation_rejects_different_or_recoverable_remote_profile(self):
+        current = sample_profile()
+        different = json.loads(json.dumps(current))
+        different["data_parent"]["identity"] = "9:9"
+        for transport, message in (
+                (SurfaceTransport(different), "does not match"),
+                (SurfaceTransport(current, state="recoverable"), "not fully managed")):
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                manifest = home._prepared_surface_manifest(directory)
+                manifest.parent.mkdir()
+                manifest.write_bytes(home._manifest_bytes(current))
+                stage = "/opt/frame-debloat-home-stage-0123456789ab"
+                home._home_stage_journal(directory, stage, False)
+                with mock.patch.object(home, "write_remote_file") as upload, \
+                        self.assertRaisesRegex(home.HomeError, message):
+                    home.install_prepared_home(transport, directory)
+                upload.assert_not_called()
+                self.assertFalse(json.loads((directory / "home-stage.json").read_text())["committed"])
 
     def test_current_and_legacy_scripts_parse(self):
         profile = sample_profile()
         predecessor = previous_profile()
+        former = former_profile()
         for script in (home.home_apply_script(profile), home.home_rollback_script(profile),
                        home._previous_home_apply_script(predecessor),
                        home._previous_home_rollback_script(predecessor),
+                       home._former_home_apply_script(former),
+                       home._former_home_rollback_script(former),
                        home._rollback_postconditions(profile), home._surface_preflight(),
                        home.legacy_home_rollback_script(), home.legacy_themed_home_rollback_script()):
             result = subprocess.run(["/bin/sh", "-n"], input=script, text=True, capture_output=True)
@@ -375,7 +549,7 @@ class HomeSurfaceTests(unittest.TestCase):
     def test_prepare_pins_parent_original_metadata_and_commit_quiesces_before_final_guards(self):
         profile = sample_profile()
         profile["originals"]["frame-home-theme"] = {**profile["data_parent"], "identity": "1:3", "sha256": home._sha(b"original")}
-        transport = SurfaceTransport(profile)
+        transport = SurfaceTransport(profile, format="absent")
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             home.prepare_home(transport, directory)
@@ -396,6 +570,23 @@ class HomeSurfaceTests(unittest.TestCase):
             self.assertEqual(len(upload.call_args_list), 8)
             self.assertTrue(json.loads((directory / "home-stage.json").read_text())["committed"])
             self.assertEqual(subprocess.run(["/bin/sh", "-n"], input=commit, text=True, capture_output=True).returncode, 0)
+
+    def test_prepare_retains_launcher_original_and_current_scripts_validate_launcher(self):
+        profile = sample_profile()
+        profile["originals"]["frame-home-theme"] = {
+            **profile["data_parent"], "identity": "1:3", "sha256": home._sha(b"launcher\n")
+        }
+        transport = SurfaceTransport(profile)
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            home.prepare_home(transport, directory)
+            prepared = home._parse_manifest(home._prepared_surface_manifest(directory).read_bytes())
+
+        self.assertEqual(prepared["originals"]["frame-home-theme"]["sha256"],
+                         home._sha(b"launcher\n"))
+        scripts = home._script_payloads(prepared)
+        self.assertIn("gallery|cinema|launcher", scripts["home-apply.sh"].decode())
+        self.assertIn(home._sha(b"launcher\n"), scripts["home-rollback.sh"].decode())
 
     def test_manifest_rejects_bad_metadata_and_old_schema(self):
         good = sample_profile()
@@ -438,6 +629,52 @@ class HomeSurfaceTests(unittest.TestCase):
         self.assertIn('test "$(identity "$data/frame-home-theme")" = "$1"', restore)
         self.assertIn('test -n "$1"', restore)
 
+    def test_real_shell_launcher_apply_persists_and_rolls_back(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            box = ShellSandbox(Path(temporary), {"frame-home-theme": b"owner theme\n"})
+            (box.managed / "theme").write_bytes(b"launcher\n")
+
+            applied = box.run(home.home_apply_script(box.profile))
+            self.assertEqual(applied.returncode, 0, applied.stderr)
+            self.assertEqual((box.managed / "theme").read_bytes(), b"launcher\n")
+            self.assertEqual((box.data / "frame-home-theme").read_bytes(), b"launcher\n")
+
+            rolled_back = box.run(home.home_rollback_script(box.profile))
+            self.assertEqual(rolled_back.returncode, 0, rolled_back.stderr)
+            self.assertEqual(box.run(home._rollback_postconditions(box.profile)).returncode, 0)
+            self.assertEqual((box.data / "frame-home-theme").read_bytes(), b"owner theme\n")
+
+    def test_real_shell_launcher_switch_inspect_and_integrated_rollback(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            box = ShellSandbox(Path(temporary), {"frame-home-theme": b"owner theme\n"})
+            self.assertEqual(box.run(home.home_apply_script(box.profile)).returncode, 0)
+
+            transport, action = box.theme_action("launcher")
+            box.acquire_from(transport)
+            switched = box.run(action)
+            self.assertEqual(switched.returncode, 0, switched.stderr)
+            self.assertEqual((box.managed / "theme").read_bytes(), b"launcher\n")
+            self.assertEqual((box.data / "frame-home-theme").read_bytes(), b"launcher\n")
+
+            class InspectTransport(SurfaceTransport):
+                def run(self, command):
+                    if "HOME_STATE=managed" in command:
+                        checked = box.run(command)
+                        if checked.returncode:
+                            raise home.HomeError(checked.stderr)
+                        return checked.stdout
+                    return super().run(command)
+
+            self.assertEqual(home.inspect_home(InspectTransport(box.profile)), "managed")
+
+            rollback_transport = SurfaceTransport(box.profile)
+            home.rollback_home(rollback_transport)
+            box.acquire_from(rollback_transport)
+            rolled_back = box.run(rollback_transport.calls[-1])
+            self.assertEqual(rolled_back.returncode, 0, rolled_back.stderr)
+            self.assertFalse(box.managed.exists())
+            self.assertEqual((box.data / "frame-home-theme").read_bytes(), b"owner theme\n")
+
     def test_stage_journal_private_and_cleanup_preserves_either_managed_format(self):
         transport = mock.Mock()
         with tempfile.TemporaryDirectory() as temporary:
@@ -448,6 +685,112 @@ class HomeSurfaceTests(unittest.TestCase):
             self.assertIn(home.PERSISTENT, transport.run.call_args.args[0])
             self.assertIn(home.LEGACY_PERSISTENT, transport.run.call_args.args[0])
             self.assertIn("/.mutation-running", transport.run.call_args.args[0])
+            self.assertIn("/opt/frame-debloat-home-stage-0123456789ab.previous",
+                          transport.run.call_args.args[0])
+
+    def test_local_state_replacement_is_durable_private_and_collision_safe(self):
+        predecessor = previous_profile()
+        stage = "/opt/frame-debloat-home-stage-0123456789ab"
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            manifest = home._prepared_surface_manifest(directory)
+            manifest.parent.mkdir()
+            manifest.write_bytes(home._manifest_bytes(predecessor))
+            manifest.chmod(0o644)
+            sync_order = []
+            replace_file = os.replace
+
+            def record_fsync(fd):
+                kind = "directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file"
+                sync_order.append(kind)
+
+            def record_replace(*args, **kwargs):
+                sync_order.append("replace")
+                return replace_file(*args, **kwargs)
+
+            with mock.patch.object(home.os, "fsync", side_effect=record_fsync), \
+                    mock.patch.object(home.os, "replace", side_effect=record_replace):
+                home._home_stage_journal(directory, stage, False)
+                home._replace_prepared_surface_manifest(directory, home._current_profile(predecessor))
+
+            journal = directory / "home-stage.json"
+            self.assertEqual(sync_order, ["file", "replace", "directory",
+                                          "file", "replace", "directory"])
+            self.assertEqual(stat.S_IMODE(journal.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(manifest.stat().st_mode), 0o600)
+
+            victim = directory / "victim"
+            victim.write_bytes(b"do not touch")
+            token = "a" * 24
+            collision = directory / f".home-stage.json.{token}.tmp"
+            collision.symlink_to(victim)
+            previous_journal = journal.read_bytes()
+            with mock.patch.object(home.secrets, "token_hex", return_value=token), \
+                    self.assertRaises(OSError):
+                home._home_stage_journal(directory, stage, True)
+            self.assertTrue(collision.is_symlink())
+            self.assertEqual(victim.read_bytes(), b"do not touch")
+            self.assertEqual(journal.read_bytes(), previous_journal)
+
+            manifest.unlink()
+            manifest.symlink_to(victim)
+            with self.assertRaisesRegex(home.HomeError, "non-regular local state"):
+                home._replace_prepared_surface_manifest(directory, home._current_profile(predecessor))
+            self.assertTrue(manifest.is_symlink())
+            self.assertEqual(victim.read_bytes(), b"do not touch")
+
+            manifest.unlink()
+            old_manifest = home._manifest_bytes(predecessor)
+            manifest.write_bytes(old_manifest)
+            token = "b" * 24
+            owned_temporary = manifest.parent / f".{manifest.name}.{token}.tmp"
+            with mock.patch.object(home.secrets, "token_hex", return_value=token), \
+                    mock.patch.object(home.os, "replace", side_effect=OSError("replace failed")), \
+                    self.assertRaisesRegex(OSError, "replace failed"):
+                home._replace_prepared_surface_manifest(directory, home._current_profile(predecessor))
+            self.assertFalse(owned_temporary.exists())
+            self.assertEqual(manifest.read_bytes(), old_manifest)
+
+    def test_upgrade_local_manifest_write_failure_keeps_predecessor_and_uncommitted_journal(self):
+        predecessor = previous_profile()
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            manifest = home._prepared_surface_manifest(directory)
+            manifest.parent.mkdir()
+            manifest.write_bytes(home._manifest_bytes(predecessor))
+            transport = SurfaceTransport(predecessor)
+
+            with mock.patch.object(home, "write_remote_file"), \
+                    mock.patch.object(home, "_replace_prepared_surface_manifest",
+                                      side_effect=OSError("local disk failure")), \
+                    self.assertRaisesRegex(OSError, "local disk failure"):
+                home.install_prepared_home(transport, directory)
+
+            self.assertTrue(any("old_moved=0" in call for call in transport.calls))
+            self.assertEqual(home._parse_manifest(manifest.read_bytes()), predecessor)
+            self.assertFalse(json.loads((directory / "home-stage.json").read_text())["committed"])
+
+    def test_local_journal_refusal_happens_before_remote_mutation_lock(self):
+        predecessor = previous_profile()
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            manifest = home._prepared_surface_manifest(directory)
+            manifest.parent.mkdir()
+            manifest.write_bytes(home._manifest_bytes(predecessor))
+            victim = directory / "victim"
+            victim.write_bytes(b"do not touch")
+            (directory / "home-stage.json").symlink_to(victim)
+            transport = SurfaceTransport(predecessor)
+
+            with mock.patch.object(home, "write_remote_file") as upload, \
+                    self.assertRaisesRegex(home.HomeError, "non-regular local state"):
+                home.install_prepared_home(transport, directory)
+
+            upload.assert_not_called()
+            self.assertEqual(victim.read_bytes(), b"do not touch")
+            self.assertFalse(any("HOME_MUTATION=" in call for call in transport.calls))
+            self.assertFalse(any("mkdir -m 700 /opt/frame-debloat-home-stage-" in call
+                                 for call in transport.calls))
 
     def test_transport_loss_preserves_staging_and_records_unproven_commit(self):
         class LostTransport(SurfaceTransport):
@@ -457,7 +800,7 @@ class HomeSurfaceTests(unittest.TestCase):
                     raise TimeoutError("remote completion unknown")
                 return super().run(command)
 
-        transport = LostTransport()
+        transport = LostTransport(format="absent")
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             home.prepare_home(transport, directory)
@@ -513,6 +856,51 @@ class HomeSurfaceTests(unittest.TestCase):
             self.assertFalse(box.managed.exists())
             self.assertFalse(box.plugin.exists())
             self.assertEqual((box.data / "frame-home-theme").read_bytes(), b"owner theme\n")
+
+    def test_real_shell_reconciles_exact_interrupted_previous_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            box = ShellSandbox(root, bundle=home.PREVIOUS_SURFACE_HASHES)
+            applied = box.run(home._previous_home_apply_script(box.profile))
+            self.assertEqual(applied.returncode, 0, applied.stderr)
+            profile, payloads, stage = prepare_upgrade_stage(box, root)
+            token = "0123456789abcdef0123456789abcdef"
+            acquired = box.run(home._surface_header() + f"mutation_acquire {token}\n")
+            self.assertEqual(acquired.returncode, 0, acquired.stderr)
+
+            action = home._upgrade_install_action(box.profile, profile, payloads, token, str(stage))
+            previous = Path(str(stage) + ".previous")
+            cleanup = (f"rm -rf -- {previous}\n"
+                       f"test ! -e {previous}; test ! -L {previous}\n"
+                       "upgrade_committed=1\n")
+            self.assertIn(cleanup, action)
+            historical_interruption = action.replace(cleanup, "upgrade_committed=1\n", 1)
+            upgraded = box.run(historical_interruption)
+            self.assertEqual(upgraded.returncode, 0, upgraded.stderr)
+            self.assertTrue(previous.is_dir())
+
+            body = home._upgrade_reconciliation_body(profile, str(stage))
+            token = "fedcba9876543210fedcba9876543210"
+            acquired = box.run(home._surface_header() + f"mutation_acquire {token}\n")
+            self.assertEqual(acquired.returncode, 0, acquired.stderr)
+            reconciled = box.run(home._surface_header() + home._mutation_context(token, owns=True) + body)
+            self.assertEqual(reconciled.returncode, 0, reconciled.stderr)
+            self.assertIn("Home upgrade reconciliation verified", reconciled.stdout)
+            self.assertFalse(previous.exists())
+            self.assertFalse((root / "mutation.lock").exists())
+            checked = box.run(home._surface_header() + home._parent_guard(profile)
+                              + home._active_checks(home.SURFACE_HASHES))
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+
+            # A directory at the same path with the wrong bundle is retained.
+            shutil.copytree(box.managed, previous)
+            token = "00112233445566778899aabbccddeeff"
+            acquired = box.run(home._surface_header() + f"mutation_acquire {token}\n")
+            self.assertEqual(acquired.returncode, 0, acquired.stderr)
+            refused = box.run(home._surface_header() + home._mutation_context(token, owns=True) + body)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertTrue(previous.is_dir())
+            self.assertFalse((root / "mutation.lock").exists())
 
     def test_real_shell_failed_upgrade_restores_exact_predecessor(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -649,7 +1037,7 @@ class HomeSurfaceTests(unittest.TestCase):
                 root = Path(temporary)
                 box = ShellSandbox(root, {"frame-home-theme": b"original theme\n"})
                 state = root / "client-state"; state.mkdir()
-                transport = SurfaceTransport(box.profile)
+                transport = SurfaceTransport(box.profile, format="absent")
                 home.prepare_home(transport, state)
                 with mock.patch.object(home, "write_remote_file"):
                     home.install_prepared_home(transport, state)

@@ -9,34 +9,41 @@ namespace Frame.PageSurface;
 
 internal sealed class OwnedWindowInput : IDisposable
 {
-    private static readonly string[] KeyNames =
+    // FLUX requires a mutable List, but this cached key definition is never changed.
+    private static readonly List<KeyValuePair<string, TVKeyGrabModes>> RemoteKeys = new()
     {
-        "Left",
-        "Right",
-        "Up",
-        "Down",
-        "Return",
-        "KP_Enter",
-        "XF86Back"
+        new KeyValuePair<string, TVKeyGrabModes>("Left", TVKeyGrabModes.OverrideExclusive),
+        new KeyValuePair<string, TVKeyGrabModes>("Right", TVKeyGrabModes.OverrideExclusive),
+        new KeyValuePair<string, TVKeyGrabModes>("Up", TVKeyGrabModes.OverrideExclusive),
+        new KeyValuePair<string, TVKeyGrabModes>("Down", TVKeyGrabModes.OverrideExclusive),
+        new KeyValuePair<string, TVKeyGrabModes>("Return", TVKeyGrabModes.OverrideExclusive),
+        new KeyValuePair<string, TVKeyGrabModes>("KP_Enter", TVKeyGrabModes.OverrideExclusive),
+        new KeyValuePair<string, TVKeyGrabModes>("XF86Back", TVKeyGrabModes.OverrideExclusive)
     };
 
     private bool grabbed;
+    private Window grabbedWindow;
     private bool disposed;
 
     internal bool ActivateAndGrab()
     {
         if (disposed) return false;
-        Release();
 
         Window window = Window.Instance;
+        bool reuseGrab = grabbed && ReferenceEquals(grabbedWindow, window);
+        if (!reuseGrab) Release();
         if (window == null) return false;
 
         try
         {
             window.SetAcceptFocus(true);
             window.Activate();
-            window.GrabKeyList(BuildKeyList());
-            grabbed = true;
+            if (!reuseGrab)
+            {
+                window.GrabKeyList(RemoteKeys);
+                grabbedWindow = window;
+                grabbed = true;
+            }
             return true;
         }
         catch
@@ -45,6 +52,7 @@ internal sealed class OwnedWindowInput : IDisposable
             // Always attempt the exact inverse list before failing closed.
             TryUngrab(window);
             grabbed = false;
+            grabbedWindow = null;
             return false;
         }
     }
@@ -52,10 +60,10 @@ internal sealed class OwnedWindowInput : IDisposable
     internal void Release()
     {
         if (!grabbed) return;
-        Window window = Window.Instance;
+        Window window = grabbedWindow;
         try
         {
-            if (window != null) window.UnGrabKeyList(BuildKeyList());
+            if (window != null) window.UnGrabKeyList(RemoteKeys);
         }
         catch
         {
@@ -63,6 +71,7 @@ internal sealed class OwnedWindowInput : IDisposable
         finally
         {
             grabbed = false;
+            grabbedWindow = null;
         }
     }
 
@@ -77,22 +86,11 @@ internal sealed class OwnedWindowInput : IDisposable
     {
         try
         {
-            window.UnGrabKeyList(BuildKeyList());
+            window.UnGrabKeyList(RemoteKeys);
         }
         catch
         {
         }
-    }
-
-    private static List<KeyValuePair<string, TVKeyGrabModes>> BuildKeyList()
-    {
-        var result = new List<KeyValuePair<string, TVKeyGrabModes>>(KeyNames.Length);
-        for (int i = 0; i < KeyNames.Length; i++)
-        {
-            result.Add(new KeyValuePair<string, TVKeyGrabModes>(
-                KeyNames[i], TVKeyGrabModes.OverrideExclusive));
-        }
-        return result;
     }
 }
 

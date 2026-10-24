@@ -4,7 +4,9 @@ import io
 import json
 import os
 import re
+import shlex
 import subprocess
+import sys
 import tempfile
 import types
 import unittest
@@ -54,6 +56,53 @@ def process_identity_output(
     for name, value in sections.items():
         raw += f"@@BEGIN {name}\n{value}@@END {name}\n"
     return raw
+
+
+def cold_home_trial_output(
+    *,
+    wall_start="100.500000000",
+    wall_return="100.800000000",
+    wall_opaque="101.050000000",
+    uptime_start="20.50",
+    uptime_return="20.80",
+    uptime_opaque="21.05",
+):
+    return f'''\
+TRIAL_SCHEMA={benchmark.SCHEMA}
+BOOT_ID_START={TEST_BOOT_ID}
+BOOT_ID_END={TEST_BOOT_ID}
+POLL_MS=25
+POLL_LIMIT=240
+OLD_CSFS_PID=10
+OLD_CSFS_START_TICKS=100
+OLD_CSFS_UIDS=5001:5001:5001:5001
+STOP_POLL=0|100.000000000|20.00|0
+STOP_POLL=1|100.025000000|20.02|1
+CSFS_PID=12
+CSFS_START_TICKS=300
+CSFS_UIDS=5001:5001:5001:5001
+HOME_MEDIA_PID=11
+HOME_MEDIA_START_TICKS=200
+HOME_MEDIA_UIDS=5001:5001:5001:5001
+COLD_START_WALL={wall_start}
+COLD_START_UPTIME={uptime_start}
+COLD_START_RETURN_WALL={wall_return}
+COLD_START_RETURN_UPTIME={uptime_return}
+OPAQUE_POLL=0|100.820000000|20.82|0
+OPAQUE_POLL=1|{wall_opaque}|{uptime_opaque}|1
+SOLE_OPAQUE_WALL={wall_opaque}
+SOLE_OPAQUE_UPTIME={uptime_opaque}
+ENDPOINT_CSFS_PSS_KB=40
+ENDPOINT_CSFS_RSS_KB=60
+ENDPOINT_CSFS_SWAP_KB=2
+ENDPOINT_HOME_MEDIA_PSS_KB=10
+ENDPOINT_HOME_MEDIA_RSS_KB=20
+ENDPOINT_HOME_MEDIA_SWAP_KB=1
+ENDPOINT_MEM_AVAILABLE_KB=900
+ENDPOINT_SWAP_TOTAL_KB=300
+ENDPOINT_SWAP_FREE_KB=250
+TRIAL_STATUS=ok
+'''
 
 
 class ProcParserTests(unittest.TestCase):
@@ -175,42 +224,7 @@ TRIAL_STATUS=ok
         self.assertEqual(len(result["home_polls"]), 2)
 
     def test_cold_home_trial_requires_fresh_identity_and_start_return_bounds(self):
-        raw = f'''\
-TRIAL_SCHEMA={benchmark.SCHEMA}
-BOOT_ID_START={TEST_BOOT_ID}
-BOOT_ID_END={TEST_BOOT_ID}
-POLL_MS=25
-POLL_LIMIT=240
-OLD_CSFS_PID=10
-OLD_CSFS_START_TICKS=100
-OLD_CSFS_UIDS=5001:5001:5001:5001
-STOP_POLL=0|100.000000000|20.00|0
-STOP_POLL=1|100.025000000|20.02|1
-CSFS_PID=12
-CSFS_START_TICKS=300
-CSFS_UIDS=5001:5001:5001:5001
-HOME_MEDIA_PID=11
-HOME_MEDIA_START_TICKS=200
-HOME_MEDIA_UIDS=5001:5001:5001:5001
-COLD_START_WALL=100.500000000
-COLD_START_UPTIME=20.50
-COLD_START_RETURN_WALL=100.800000000
-COLD_START_RETURN_UPTIME=20.80
-OPAQUE_POLL=0|100.820000000|20.82|0
-OPAQUE_POLL=1|101.050000000|21.05|1
-SOLE_OPAQUE_WALL=101.050000000
-SOLE_OPAQUE_UPTIME=21.05
-ENDPOINT_CSFS_PSS_KB=40
-ENDPOINT_CSFS_RSS_KB=60
-ENDPOINT_CSFS_SWAP_KB=2
-ENDPOINT_HOME_MEDIA_PSS_KB=10
-ENDPOINT_HOME_MEDIA_RSS_KB=20
-ENDPOINT_HOME_MEDIA_SWAP_KB=1
-ENDPOINT_MEM_AVAILABLE_KB=900
-ENDPOINT_SWAP_TOTAL_KB=300
-ENDPOINT_SWAP_FREE_KB=250
-TRIAL_STATUS=ok
-'''
+        raw = cold_home_trial_output()
         result = benchmark.parse_cold_home_trial(raw)
         self.assertEqual(
             result["old_csfs"],
@@ -222,6 +236,7 @@ TRIAL_STATUS=ok
         )
         self.assertEqual(result["cold_start_to_opaque_wall_ms"], 550.0)
         self.assertEqual(result["cold_start_dispatch_to_return_wall_ms"], 300.0)
+        self.assertTrue(result["wall_clock_order_valid"])
         self.assertNotIn("home_to_opaque_wall_ms", result)
         self.assertEqual(len(result["opaque_polls"]), 2)
         self.assertEqual(
@@ -246,6 +261,58 @@ TRIAL_STATUS=ok
             benchmark.parse_cold_home_trial(
                 raw.replace("ENDPOINT_SWAP_FREE_KB=250", "ENDPOINT_SWAP_FREE_KB=301")
             )
+
+    def test_cold_home_trial_enforces_monotonic_timestamp_order(self):
+        result = benchmark.parse_cold_home_trial(cold_home_trial_output())
+        self.assertEqual(result["cold_start_to_opaque_uptime_ms"], 550.0)
+        self.assertEqual(result["cold_start_dispatch_to_return_uptime_ms"], 300.0)
+
+        with self.assertRaisesRegex(
+            benchmark.BenchmarkError, "launcher return preceded its dispatch"
+        ):
+            benchmark.parse_cold_home_trial(
+                cold_home_trial_output(uptime_return="20.49")
+            )
+        with self.assertRaisesRegex(
+            benchmark.BenchmarkError, "endpoint preceded launcher return"
+        ):
+            benchmark.parse_cold_home_trial(
+                cold_home_trial_output(uptime_opaque="20.79")
+            )
+
+    def test_cold_home_trial_nulls_backward_wall_clock_diagnostics(self):
+        result = benchmark.parse_cold_home_trial(
+            cold_home_trial_output(wall_opaque="100.700000000")
+        )
+        self.assertFalse(result["wall_clock_order_valid"])
+        self.assertIsNone(result["cold_start_to_opaque_wall_ms"])
+        self.assertIsNone(result["cold_start_dispatch_to_return_wall_ms"])
+        self.assertEqual(result["cold_start_to_opaque_uptime_ms"], 550.0)
+        self.assertEqual(result["cold_start_dispatch_to_return_uptime_ms"], 300.0)
+
+    def test_cold_home_trial_nulls_every_nonfinite_wall_clock_diagnostic(self):
+        for field in ("wall_start", "wall_return", "wall_opaque"):
+            for value in ("NaN", "+Infinity", "-Infinity"):
+                with self.subTest(field=field, value=value):
+                    result = benchmark.parse_cold_home_trial(
+                        cold_home_trial_output(**{field: value})
+                    )
+                    self.assertFalse(result["wall_clock_order_valid"])
+                    self.assertIsNone(result["cold_start_to_opaque_wall_ms"])
+                    self.assertIsNone(
+                        result["cold_start_dispatch_to_return_wall_ms"]
+                    )
+                    self.assertEqual(
+                        result["cold_start_to_opaque_uptime_ms"], 550.0
+                    )
+                    self.assertEqual(
+                        result["cold_start_dispatch_to_return_uptime_ms"], 300.0
+                    )
+                    raw_event = {"kind": "cold_home_trial", "metrics": result}
+                    self.assertEqual(
+                        json.loads(json.dumps(raw_event, allow_nan=False)),
+                        raw_event,
+                    )
 
 
 class GeneratedShellTests(unittest.TestCase):
@@ -280,6 +347,317 @@ class GeneratedShellTests(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_suspend_retains_exact_live_theme_before_rollback_and_resume_uses_it(self):
+        originals = dict.fromkeys(home.SURFACE_FILES)
+        originals["frame-home-theme"] = {
+            "identity": "1:2",
+            "uid": 1234,
+            "gid": 2345,
+            "mode": "640",
+            "label": "Original::Theme",
+            "sha256": home._sha(b"cinema\n"),
+        }
+        profile = home._profile(
+            originals,
+            {
+                "identity": "1:3",
+                "uid": 5001,
+                "gid": 1051,
+                "mode": "755",
+                "label": home.CSFS_LABEL,
+            },
+        )
+        scripts = home._script_payloads(profile)
+        suspend = benchmark.suspend_home_command(profile, scripts)
+        resume = benchmark.resume_home_command(profile, scripts)
+        rollback = f'run_checked "$p/home-rollback.sh" {home._sha(scripts["home-rollback.sh"])} "$mutation_token"'
+        apply = f'run_checked "$p/home-apply.sh" {home._sha(scripts["home-apply.sh"])} "$mutation_token"'
+
+        retained = 'retained_theme=$(cat "$data/frame-home-theme")'
+        temporary = 'retained_theme_temporary="$p/.benchmark-theme.next"'
+        reject_stale = 'absent "$retained_theme_temporary"'
+        write_temporary = "(umask 077; printf '%s\\n' \"$retained_theme\" > \"$temporary\")"
+        replace_theme = 'mv -T "$temporary" "$p/theme"'
+        verify_theme = 'test "$(cat "$p/theme")" = "$retained_theme"'
+        for line in (
+            retained,
+            temporary,
+            reject_stale,
+            write_temporary,
+            'metadata_matches "$temporary" 0 0 600 User::Home',
+            replace_theme,
+            'metadata_matches "$p/theme" 0 0 600 User::Home',
+            verify_theme,
+        ):
+            self.assertIn(line, suspend)
+        self.assertLess(suspend.index(retained), suspend.index(rollback))
+        self.assertLess(suspend.index(temporary), suspend.index(reject_stale))
+        self.assertLess(suspend.index(reject_stale), suspend.index(write_temporary))
+        self.assertLess(suspend.index(write_temporary), suspend.index(replace_theme))
+        self.assertLess(suspend.index(replace_theme), suspend.index(verify_theme))
+        self.assertLess(suspend.index(verify_theme), suspend.index(rollback))
+
+        resume_retained = 'retained_theme=$(cat "$p/theme")'
+        resume_publish = (
+            'publish "$p/theme" "$data/frame-home-theme" 5001 1051 660 '
+            + home.CSFS_LABEL
+        )
+        self.assertIn(resume_publish, resume)
+        self.assertLess(resume.index(resume_retained), resume.index("quiesce\n"))
+        self.assertLess(resume.index("quiesce\n"), resume.index(resume_publish))
+        self.assertLess(resume.index(resume_publish), resume.index(apply))
+
+    def test_real_shell_suspend_stock_resume_cycle_preserves_gallery_and_launcher(self):
+        originals = dict.fromkeys(home.SURFACE_FILES)
+        originals["frame-home-theme"] = {
+            "identity": "1:2",
+            "uid": 1234,
+            "gid": 2345,
+            "mode": "640",
+            "label": "Original::Theme",
+            "sha256": home._sha(b"cinema\n"),
+        }
+        profile = home._profile(
+            originals,
+            {
+                "identity": "1:3",
+                "uid": 5001,
+                "gid": 1051,
+                "mode": "755",
+                "label": home.CSFS_LABEL,
+            },
+        )
+        scripts = home._script_payloads(profile)
+        suspend = benchmark.suspend_home_command(profile, scripts)
+        resume = benchmark.resume_home_command(profile, scripts)
+        suspend_start = suspend.index('test -d "$p"; test ! -L "$p"\n')
+        suspend_fragment = suspend[suspend_start:]
+        resume_start = resume.index('regular "$p/theme"\nretained_theme=')
+        apply_line = (
+            f'run_checked "$p/home-apply.sh" '
+            f'{home._sha(scripts["home-apply.sh"])} "$mutation_token"\n'
+        )
+        resume_end = resume.index(apply_line, resume_start) + len(apply_line)
+        resume_fragment = resume[resume_start:resume_end]
+        python = shlex.quote(sys.executable)
+
+        for selected in ("gallery", "launcher"):
+            with self.subTest(selected=selected), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                managed = root / "managed"
+                data = root / "data"
+                managed.mkdir()
+                data.mkdir()
+                events = root / "events"
+                events.write_text("", encoding="utf-8")
+                (managed / "theme").write_text("cinema\n", encoding="utf-8")
+                (data / "frame-home-theme").write_text(
+                    selected + "\n", encoding="utf-8"
+                )
+                (managed / "home-rollback.sh").write_text(
+                    "#!/bin/sh\nset -eu\n"
+                    + f"printf '%s\\n' cinema > {shlex.quote(str(data / 'frame-home-theme'))}\n"
+                    + f"printf '%s\\n' stock >> {shlex.quote(str(events))}\n",
+                    encoding="utf-8",
+                )
+                (managed / "home-postrollback.sh").write_text(
+                    "#!/bin/sh\nset -eu\n", encoding="utf-8"
+                )
+                (managed / "home-apply.sh").write_text(
+                    "#!/bin/sh\nset -eu\n"
+                    + f"p={shlex.quote(str(managed))}\n"
+                    + f"data={shlex.quote(str(data))}\n"
+                    + 'theme=$(cat "$p/theme")\n'
+                    + 'if test -f "$data/frame-home-theme"; then\n'
+                    + '  live_theme=$(cat "$data/frame-home-theme")\n'
+                    + '  case "$live_theme" in gallery|cinema|launcher) theme=$live_theme ;; esac\n'
+                    + "fi\n"
+                    + "printf '%s\\n' \"$theme\" > \"$p/theme.next\"\n"
+                    + 'mv "$p/theme.next" "$p/theme"\n'
+                    + "printf '%s\\n' \"$theme\" > \"$data/frame-home-theme\"\n"
+                    + f"printf 'managed:%s\\n' \"$theme\" >> {shlex.quote(str(events))}\n",
+                    encoding="utf-8",
+                )
+
+                prefix = f'''set -eu
+p={shlex.quote(str(managed))}
+data={shlex.quote(str(data))}
+mutation_token=test-token
+temporary=
+regular() {{ test -f "$1" && test ! -L "$1"; }}
+absent() {{ test ! -e "$1" && test ! -L "$1"; }}
+digest() {{ {python} -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"; }}
+metadata_matches() {{ test -e "$1" && test ! -L "$1"; }}
+chown() {{ :; }}
+chsmack() {{ :; }}
+mv() {{ test "$1" = -T; command mv "$2" "$3"; }}
+quiesce() {{ printf '%s\n' quiesced >> {shlex.quote(str(events))}; }}
+publish() {{
+  cp "$1" "$2.benchmark-publish"
+  chmod "$5" "$2.benchmark-publish"
+  mv -T "$2.benchmark-publish" "$2"
+}}
+run_checked() {{ /bin/sh "$1"; }}
+'''
+                suspended = subprocess.run(
+                    ["/bin/sh"],
+                    input=prefix + suspend_fragment,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(suspended.returncode, 0, suspended.stderr)
+                self.assertIn("BENCHMARK_HOME_STATE=stock", suspended.stdout)
+                self.assertEqual(
+                    (managed / "theme").read_text(encoding="utf-8"),
+                    selected + "\n",
+                )
+                self.assertEqual(
+                    (data / "frame-home-theme").read_text(encoding="utf-8"),
+                    "cinema\n",
+                )
+
+                resumed = subprocess.run(
+                    ["/bin/sh"],
+                    input=prefix + resume_fragment,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(resumed.returncode, 0, resumed.stderr)
+                self.assertEqual(
+                    (managed / "theme").read_text(encoding="utf-8"),
+                    selected + "\n",
+                )
+                self.assertEqual(
+                    (data / "frame-home-theme").read_text(encoding="utf-8"),
+                    selected + "\n",
+                )
+                self.assertEqual(
+                    events.read_text(encoding="utf-8").splitlines(),
+                    ["stock", "quiesced", f"managed:{selected}"],
+                )
+
+    def test_real_shell_resume_retries_after_theme_publish_and_apply_failure(self):
+        originals = dict.fromkeys(home.SURFACE_FILES)
+        originals["frame-home-theme"] = {
+            "identity": "1:2",
+            "uid": 1234,
+            "gid": 2345,
+            "mode": "640",
+            "label": "Original::Theme",
+            "sha256": home._sha(b"cinema\n"),
+        }
+        profile = home._profile(
+            originals,
+            {
+                "identity": "1:3",
+                "uid": 5001,
+                "gid": 1051,
+                "mode": "755",
+                "label": home.CSFS_LABEL,
+            },
+        )
+        scripts = home._script_payloads(profile)
+        resume = benchmark.resume_home_command(profile, scripts)
+        resume_start = resume.index('regular "$p/theme"\nretained_theme=')
+        apply_line = (
+            f'run_checked "$p/home-apply.sh" '
+            f'{home._sha(scripts["home-apply.sh"])} "$mutation_token"\n'
+        )
+        resume_end = resume.index(apply_line, resume_start) + len(apply_line)
+        resume_fragment = resume[resume_start:resume_end]
+        python = shlex.quote(sys.executable)
+
+        for selected in ("gallery", "launcher"):
+            with self.subTest(selected=selected), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                managed = root / "managed"
+                data = root / "data"
+                managed.mkdir()
+                data.mkdir()
+                events = root / "events"
+                events.write_text("", encoding="utf-8")
+                fail_once = root / "fail-once"
+                fail_once.write_text("1\n", encoding="utf-8")
+                (managed / "theme").write_text(selected + "\n", encoding="utf-8")
+                (data / "frame-home-theme").write_text("cinema\n", encoding="utf-8")
+                (managed / "home-apply.sh").write_text(
+                    "#!/bin/sh\nset -eu\n"
+                    + f"cp {shlex.quote(str(managed / 'theme'))} "
+                    + f"{shlex.quote(str(data / 'frame-home-theme'))}\n"
+                    + f"printf '%s\\n' applied >> {shlex.quote(str(events))}\n",
+                    encoding="utf-8",
+                )
+                prefix = f'''set -eu
+p={shlex.quote(str(managed))}
+data={shlex.quote(str(data))}
+mutation_token=test-token
+fail_once={shlex.quote(str(fail_once))}
+regular() {{ test -f "$1" && test ! -L "$1"; }}
+absent() {{ test ! -e "$1" && test ! -L "$1"; }}
+digest() {{ {python} -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$1"; }}
+metadata_matches() {{ test -e "$1" && test ! -L "$1"; }}
+mv() {{ test "$1" = -T; command mv "$2" "$3"; }}
+quiesce() {{ printf '%s\n' quiesced >> {shlex.quote(str(events))}; }}
+publish() {{
+  cp "$1" "$2.benchmark-publish"
+  chmod "$5" "$2.benchmark-publish"
+  mv -T "$2.benchmark-publish" "$2"
+}}
+run_checked() {{
+  if test -e "$fail_once"; then
+    rm "$fail_once"
+    return 73
+  fi
+  /bin/sh "$1"
+}}
+'''
+                failed = subprocess.run(
+                    ["/bin/sh"],
+                    input=prefix + resume_fragment,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(failed.returncode, 73, failed.stderr)
+                self.assertEqual(
+                    (data / "frame-home-theme").read_text(encoding="utf-8"),
+                    selected + "\n",
+                )
+
+                retried = subprocess.run(
+                    ["/bin/sh"],
+                    input=prefix + resume_fragment,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertEqual(retried.returncode, 0, retried.stderr)
+                self.assertEqual(
+                    (data / "frame-home-theme").read_text(encoding="utf-8"),
+                    selected + "\n",
+                )
+                self.assertEqual(
+                    events.read_text(encoding="utf-8").splitlines(),
+                    ["quiesced", "quiesced", "applied"],
+                )
+                (data / "frame-home-theme").write_text(
+                    "unexpected\n", encoding="utf-8"
+                )
+                rejected = subprocess.run(
+                    ["/bin/sh"],
+                    input=prefix + resume_fragment,
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertEqual(
+                    events.read_text(encoding="utf-8").splitlines(),
+                    ["quiesced", "quiesced", "applied"],
+                )
+
     def test_direction_probe_gates_on_sole_opaque_home(self):
         command = benchmark.direction_trace_command("Right", 400)
         self.assertIn("opaque_home_only", command)
@@ -302,17 +680,26 @@ class GeneratedShellTests(unittest.TestCase):
         self.assertIn("COLD_START_RETURN_WALL", command)
         self.assertIn("OPAQUE_POLL", command)
         self.assertIn("SOLE_OPAQUE_WALL", command)
-        self.assertLess(
-            command.index("cold_start_wall=$(wall_now)"),
-            command.index(
-                "app_launcher -s com.samsung.tv.csfs -u 5001 entry_point cold_booting"
-            ),
+        dispatch = command.index(
+            "app_launcher -s com.samsung.tv.csfs -u 5001 entry_point cold_booting"
+        )
+        self.assertLess(command.index("cold_start_wall=$(wall_now)"), dispatch)
+        self.assertLess(command.index("cold_start_uptime=$(uptime_now)"), dispatch)
+        self.assertIn(
+            "cold_start_wall=$(wall_now) || status clock_failed\n"
+            "cold_start_uptime=$(uptime_now) || status uptime_failed\n"
+            "app_launcher -s com.samsung.tv.csfs",
+            command,
         )
         self.assertLess(
-            command.index(
-                "app_launcher -s com.samsung.tv.csfs -u 5001 entry_point cold_booting"
-            ),
+            dispatch,
             command.index("return_uptime=$(uptime_now)"),
+        )
+        self.assertIn(
+            'if opaque_exact "$csfs_target"; then\n'
+            "    opaque_uptime=$(uptime_now) || status uptime_failed\n"
+            "    opaque_wall=$(wall_now) || status clock_failed\n",
+            command,
         )
         self.assertNotIn("PRE_KEY_OPAQUE", command)
         self.assertNotIn("HOME_KEY_UP", command)
@@ -564,6 +951,95 @@ class DesignTests(unittest.TestCase):
                 benchmark.BenchmarkError, "PowerState"
             ):
                 benchmark.require_power_on({"power_state": state})
+
+    def test_managed_candidate_attestation_records_exact_bundle_and_expectations(self):
+        expected = home.SURFACE_HASHES[benchmark.MANAGED_PRIMARY_DLL]
+        candidate = benchmark.managed_candidate_attestation(
+            home.SURFACE_HASHES,
+            "gallery",
+            expected,
+            "gallery",
+        )
+        self.assertEqual(candidate["bundle_sha256"], home.SURFACE_HASHES)
+        self.assertEqual(candidate["primary_dll"], benchmark.MANAGED_PRIMARY_DLL)
+        self.assertEqual(candidate["primary_dll_sha256"], expected)
+        self.assertEqual(candidate["starting_theme"], "gallery")
+        self.assertTrue(candidate["expectations_passed"])
+
+        stale = benchmark.managed_candidate_attestation(
+            home.SURFACE_HASHES,
+            "cinema",
+            "0" * 64,
+            "gallery",
+        )
+        self.assertFalse(stale["expectations_passed"])
+        self.assertEqual(
+            stale["expectation_checks"],
+            {"managed_dll_sha256": False, "starting_theme": False},
+        )
+
+    def test_release_gate_arguments_require_publication_strength_provenance(self):
+        parser = benchmark.build_parser()
+        digest = home.SURFACE_HASHES[benchmark.MANAGED_PRIMARY_DLL]
+        valid = benchmark.validate_args(
+            parser.parse_args(
+                [
+                    "--tv",
+                    "10.0.0.2",
+                    "--cold-home",
+                    "--protocol",
+                    "mirrored",
+                    "--blocks",
+                    "2",
+                    "--trials",
+                    "4",
+                    "--expect-managed-dll-sha256",
+                    digest.upper(),
+                    "--expect-starting-theme",
+                    "gallery",
+                    "--release-gate",
+                ]
+            )
+        )
+        self.assertTrue(valid.release_gate)
+        self.assertEqual(valid.expected_managed_dll_sha256, digest)
+        self.assertEqual(valid.expected_starting_theme, "gallery")
+
+        invalid_cases = (
+            ([], "cold-home"),
+            (["--cold-home", "--protocol", "mirrored"], "at least 2 blocks"),
+            (
+                [
+                    "--cold-home",
+                    "--protocol",
+                    "mirrored",
+                    "--blocks",
+                    "2",
+                    "--trials",
+                    "3",
+                ],
+                "at least 4 measured trials",
+            ),
+            (
+                [
+                    "--cold-home",
+                    "--protocol",
+                    "mirrored",
+                    "--blocks",
+                    "2",
+                    "--trials",
+                    "4",
+                ],
+                "requires --expect-managed-dll-sha256",
+            ),
+        )
+        for extra, message in invalid_cases:
+            with self.subTest(extra=extra), self.assertRaisesRegex(
+                benchmark.BenchmarkError, message
+            ):
+                benchmark.validate_args(
+                    parser.parse_args(["--tv", "10.0.0.2", "--release-gate", *extra])
+                )
 
     def test_cold_mode_preserves_one_paired_block_and_allows_mirrored_blocks(self):
         parser = benchmark.build_parser()
@@ -840,10 +1316,20 @@ class DesignTests(unittest.TestCase):
         self.assertEqual(summary["design"]["phases_per_block"], 4)
         self.assertEqual(summary["design"]["phases_requested"], 8)
         self.assertEqual(summary["completed_phases"], 8)
-        self.assertEqual(summary["design"]["primary_metric"], "cold_start_to_opaque_wall_ms")
+        self.assertEqual(
+            summary["design"]["primary_metric"],
+            "cold_start_to_opaque_uptime_ms",
+        )
         self.assertEqual(
             summary["design"]["secondary_metric"],
-            "cold_start_dispatch_to_return_wall_ms",
+            "cold_start_dispatch_to_return_uptime_ms",
+        )
+        self.assertEqual(
+            summary["design"]["wall_clock_diagnostic_metrics"],
+            [
+                "cold_start_to_opaque_wall_ms",
+                "cold_start_dispatch_to_return_wall_ms",
+            ],
         )
         self.assertNotIn("home_to_opaque_wall_ms", managed)
         self.assertEqual(managed["cold_start_to_opaque_wall_ms"]["count"], 8)
@@ -858,11 +1344,15 @@ class DesignTests(unittest.TestCase):
             [
                 {
                     "block": 0,
+                    "cold_start_to_opaque_uptime_ms_stock_minus_managed": 120.0,
+                    "cold_start_dispatch_to_return_uptime_ms_stock_minus_managed": 75.0,
                     "cold_start_to_opaque_wall_ms_stock_minus_managed": 120.0,
                     "cold_start_dispatch_to_return_wall_ms_stock_minus_managed": 75.0,
                 },
                 {
                     "block": 1,
+                    "cold_start_to_opaque_uptime_ms_stock_minus_managed": 90.0,
+                    "cold_start_dispatch_to_return_uptime_ms_stock_minus_managed": 55.0,
                     "cold_start_to_opaque_wall_ms_stock_minus_managed": 90.0,
                     "cold_start_dispatch_to_return_wall_ms_stock_minus_managed": 55.0,
                 },
@@ -877,14 +1367,20 @@ class DesignTests(unittest.TestCase):
                     "order": "managed-first",
                     "phase_medians_ms": {
                         "managed": {
+                            "cold_start_to_opaque_uptime_ms": 100.0,
+                            "cold_start_dispatch_to_return_uptime_ms": 60.0,
                             "cold_start_to_opaque_wall_ms": 100.0,
                             "cold_start_dispatch_to_return_wall_ms": 60.0,
                         },
                         "stock": {
+                            "cold_start_to_opaque_uptime_ms": 200.0,
+                            "cold_start_dispatch_to_return_uptime_ms": 120.0,
                             "cold_start_to_opaque_wall_ms": 200.0,
                             "cold_start_dispatch_to_return_wall_ms": 120.0,
                         },
                     },
+                    "cold_start_to_opaque_uptime_ms_stock_minus_managed": 100.0,
+                    "cold_start_dispatch_to_return_uptime_ms_stock_minus_managed": 60.0,
                     "cold_start_to_opaque_wall_ms_stock_minus_managed": 100.0,
                     "cold_start_dispatch_to_return_wall_ms_stock_minus_managed": 60.0,
                 },
@@ -894,14 +1390,20 @@ class DesignTests(unittest.TestCase):
                     "order": "stock-first",
                     "phase_medians_ms": {
                         "stock": {
+                            "cold_start_to_opaque_uptime_ms": 300.0,
+                            "cold_start_dispatch_to_return_uptime_ms": 180.0,
                             "cold_start_to_opaque_wall_ms": 300.0,
                             "cold_start_dispatch_to_return_wall_ms": 180.0,
                         },
                         "managed": {
+                            "cold_start_to_opaque_uptime_ms": 150.0,
+                            "cold_start_dispatch_to_return_uptime_ms": 90.0,
                             "cold_start_to_opaque_wall_ms": 150.0,
                             "cold_start_dispatch_to_return_wall_ms": 90.0,
                         },
                     },
+                    "cold_start_to_opaque_uptime_ms_stock_minus_managed": 150.0,
+                    "cold_start_dispatch_to_return_uptime_ms_stock_minus_managed": 90.0,
                     "cold_start_to_opaque_wall_ms_stock_minus_managed": 150.0,
                     "cold_start_dispatch_to_return_wall_ms_stock_minus_managed": 90.0,
                 },
@@ -911,14 +1413,20 @@ class DesignTests(unittest.TestCase):
                     "order": "stock-first",
                     "phase_medians_ms": {
                         "stock": {
+                            "cold_start_to_opaque_uptime_ms": 150.0,
+                            "cold_start_dispatch_to_return_uptime_ms": 90.0,
                             "cold_start_to_opaque_wall_ms": 150.0,
                             "cold_start_dispatch_to_return_wall_ms": 90.0,
                         },
                         "managed": {
+                            "cold_start_to_opaque_uptime_ms": 75.0,
+                            "cold_start_dispatch_to_return_uptime_ms": 45.0,
                             "cold_start_to_opaque_wall_ms": 75.0,
                             "cold_start_dispatch_to_return_wall_ms": 45.0,
                         },
                     },
+                    "cold_start_to_opaque_uptime_ms_stock_minus_managed": 75.0,
+                    "cold_start_dispatch_to_return_uptime_ms_stock_minus_managed": 45.0,
                     "cold_start_to_opaque_wall_ms_stock_minus_managed": 75.0,
                     "cold_start_dispatch_to_return_wall_ms_stock_minus_managed": 45.0,
                 },
@@ -928,14 +1436,20 @@ class DesignTests(unittest.TestCase):
                     "order": "managed-first",
                     "phase_medians_ms": {
                         "managed": {
+                            "cold_start_to_opaque_uptime_ms": 125.0,
+                            "cold_start_dispatch_to_return_uptime_ms": 75.0,
                             "cold_start_to_opaque_wall_ms": 125.0,
                             "cold_start_dispatch_to_return_wall_ms": 75.0,
                         },
                         "stock": {
+                            "cold_start_to_opaque_uptime_ms": 225.0,
+                            "cold_start_dispatch_to_return_uptime_ms": 135.0,
                             "cold_start_to_opaque_wall_ms": 225.0,
                             "cold_start_dispatch_to_return_wall_ms": 135.0,
                         },
                     },
+                    "cold_start_to_opaque_uptime_ms_stock_minus_managed": 100.0,
+                    "cold_start_dispatch_to_return_uptime_ms_stock_minus_managed": 60.0,
                     "cold_start_to_opaque_wall_ms_stock_minus_managed": 100.0,
                     "cold_start_dispatch_to_return_wall_ms_stock_minus_managed": 60.0,
                 },
@@ -953,6 +1467,281 @@ class DesignTests(unittest.TestCase):
             ],
             [0, 0],
         )
+
+    def test_release_gate_requires_complete_positive_primary_cold_evidence(self):
+        digest = home.SURFACE_HASHES[benchmark.MANAGED_PRIMARY_DLL]
+        candidate = benchmark.managed_candidate_attestation(
+            home.SURFACE_HASHES,
+            "gallery",
+            digest,
+            "gallery",
+        )
+        runner = object.__new__(benchmark.BenchmarkRun)
+        runner.options = types.SimpleNamespace(
+            cold_home=True,
+            protocol="mirrored",
+            blocks=2,
+            warmups=1,
+            trials=4,
+            poll_ms=25,
+            opaque_timeout_s=Decimal("6"),
+            source_settle_s=Decimal("0.25"),
+            trace_window_ms=400,
+            settle_s=Decimal("2"),
+            release_gate=True,
+            expected_managed_dll_sha256=digest,
+            expected_starting_theme="gallery",
+        )
+        runner.journal = types.SimpleNamespace(run_id="release-run")
+        runner.raw_path = Path("raw.jsonl")
+        runner.summary_path = Path("summary.json")
+        runner.target = {"managed_candidate": candidate}
+        runner.managed_candidate = candidate
+        runner.restoration = {"attempted": True, "verified": True}
+        runner.errors = []
+
+        def home_result(condition, trial):
+            uptime_opaque_ms = (100 if condition == "managed" else 200) + trial
+            # Hostile wall-clock adjustments favour stock. The gate must use
+            # monotonic TV uptime and retain these values only as diagnostics.
+            wall_opaque_ms = (300 if condition == "managed" else 200) + trial
+            # Deliberately favour stock for dispatch-to-return. The strict gate
+            # evaluates the primary sole-opaque endpoint only.
+            return_ms = (500 if condition == "managed" else 100) + trial
+            return {
+                "cold_start_to_opaque_wall_ms": wall_opaque_ms,
+                "cold_start_to_opaque_uptime_ms": uptime_opaque_ms,
+                "cold_start_dispatch_to_return_wall_ms": return_ms,
+                "cold_start_dispatch_to_return_uptime_ms": return_ms,
+                "csfs": {"pid": 12, "start_ticks": 300, "uids": [5001] * 4},
+                "home_media": {"pid": 11, "start_ticks": 200, "uids": [5001] * 4},
+                "endpoint_combined_process_memory_kb": {
+                    "Pss": 50,
+                    "Rss": 80,
+                    "Swap": 3,
+                },
+                "endpoint_system_memory_kb": {
+                    "MemAvailable": 900,
+                    "SwapUsed": 50,
+                },
+            }
+
+        runner.phases = [
+            {
+                "block": block,
+                "position": position,
+                "condition": condition,
+                "trials": [
+                    {"trial": trial, "home": home_result(condition, trial)}
+                    for trial in range(runner.options.trials)
+                ],
+                "process_interval": None,
+            }
+            for block in range(runner.options.blocks)
+            for position, condition in enumerate(
+                benchmark.condition_order_for_block(block, runner.options.protocol)
+            )
+        ]
+        summary = runner.summary("complete")
+        gate = summary["release_gate"]
+        self.assertEqual(gate["status"], "passing")
+        self.assertTrue(gate["passed"])
+        self.assertEqual(gate["observed"]["managed_primary_count"], 16)
+        self.assertEqual(
+            gate["requirements"]["primary_metric"],
+            "cold_start_to_opaque_uptime_ms",
+        )
+        self.assertTrue(
+            all(
+                item["cold_start_to_opaque_wall_ms_stock_minus_managed"] < 0
+                for item in summary["adjacent_phase_pair_median_differences_ms"]
+            )
+        )
+        self.assertTrue(
+            all(
+                item["cold_start_dispatch_to_return_wall_ms_stock_minus_managed"] < 0
+                for item in summary["adjacent_phase_pair_median_differences_ms"]
+            )
+        )
+
+        for phase in runner.phases:
+            for trial in phase["trials"]:
+                trial["home"]["cold_start_to_opaque_wall_ms"] = None
+                trial["home"]["cold_start_dispatch_to_return_wall_ms"] = None
+        unavailable_wall = runner.summary("complete")
+        json.dumps(unavailable_wall, allow_nan=False)
+        self.assertTrue(unavailable_wall["release_gate"]["passed"])
+        self.assertEqual(
+            unavailable_wall["aggregate"]["managed"][
+                "cold_start_to_opaque_wall_ms"
+            ]["count"],
+            0,
+        )
+        self.assertTrue(
+            all(
+                item["cold_start_to_opaque_wall_ms_stock_minus_managed"] is None
+                and item[
+                    "cold_start_dispatch_to_return_wall_ms_stock_minus_managed"
+                ]
+                is None
+                for item in unavailable_wall[
+                    "adjacent_phase_pair_median_differences_ms"
+                ]
+            )
+        )
+
+        for trial in runner.phases[0]["trials"]:
+            trial["home"]["cold_start_to_opaque_uptime_ms"] += 100
+        zero_pair = runner.summary("complete")["release_gate"]
+        self.assertEqual(zero_pair["status"], "non_passing")
+        self.assertIn(
+            "all_adjacent_pair_primary_effects_positive",
+            zero_pair["failed_checks"],
+        )
+
+        runner.phases.pop()
+        partial = runner.summary("failed")["release_gate"]
+        self.assertEqual(partial["status"], "non_passing")
+        self.assertIn("benchmark_complete", partial["failed_checks"])
+        self.assertIn("all_requested_phases_complete", partial["failed_checks"])
+        self.assertIn("all_requested_blocks_complete", partial["failed_checks"])
+        self.assertIn("all_adjacent_pairs_complete", partial["failed_checks"])
+
+    def test_non_passing_release_gate_returns_nonzero_after_complete_run(self):
+        digest = home.SURFACE_HASHES[benchmark.MANAGED_PRIMARY_DLL]
+        options = types.SimpleNamespace(
+            tv="10.0.0.2",
+            state_root=None,
+            existing_owner_state=False,
+            output_directory=Path("evidence"),
+            protocol="mirrored",
+            blocks=2,
+            trials=4,
+            warmups=1,
+            poll_ms=25,
+            opaque_timeout_s=Decimal("6"),
+            source_settle_s=Decimal("0.25"),
+            trace_window_ms=400,
+            settle_s=Decimal("2"),
+            transport_timeout_s=60,
+            cold_home=True,
+            expected_managed_dll_sha256=digest,
+            expected_starting_theme="gallery",
+            release_gate=True,
+        )
+        events = []
+        journal = types.SimpleNamespace(
+            append=mock.Mock(side_effect=lambda kind, **payload: events.append(kind)),
+            close=mock.Mock(),
+        )
+        runner = types.SimpleNamespace(
+            run_all=mock.Mock(),
+            restore=mock.Mock(),
+            record_error=mock.Mock(),
+            summary=mock.Mock(
+                return_value={
+                    "release_gate": {
+                        "enabled": True,
+                        "passed": False,
+                        "status": "non_passing",
+                        "failed_checks": ["managed_primary_p95_below_stock"],
+                    }
+                }
+            ),
+        )
+        with (
+            mock.patch.object(
+                benchmark,
+                "prepare_output",
+                return_value=("run", Path("raw.jsonl"), Path("summary.json")),
+            ),
+            mock.patch.object(benchmark, "RawJournal", return_value=journal),
+            mock.patch.object(benchmark, "BenchmarkRun", return_value=runner),
+            mock.patch.object(
+                benchmark,
+                "write_summary_exclusive",
+                side_effect=lambda path, summary: events.append("summary_written"),
+            ) as write_summary,
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            result = benchmark.execute(options)
+
+        self.assertEqual(result, 1)
+        runner.run_all.assert_called_once_with()
+        runner.restore.assert_called_once_with()
+        runner.summary.assert_called_once_with("complete")
+        write_summary.assert_called_once()
+        journal.append.assert_any_call(
+            "run_finished",
+            status="complete",
+            summary_path="summary.json",
+            release_gate=runner.summary.return_value["release_gate"],
+        )
+        self.assertLess(events.index("summary_written"), events.index("run_finished"))
+        journal.close.assert_called_once_with()
+
+        failing_journal = types.SimpleNamespace(append=mock.Mock(), close=mock.Mock())
+        with (
+            mock.patch.object(
+                benchmark,
+                "prepare_output",
+                return_value=("run", Path("raw.jsonl"), Path("summary.json")),
+            ),
+            mock.patch.object(
+                benchmark, "RawJournal", return_value=failing_journal
+            ),
+            mock.patch.object(benchmark, "BenchmarkRun", return_value=runner),
+            mock.patch.object(
+                benchmark,
+                "write_summary_exclusive",
+                side_effect=OSError("summary commit failed"),
+            ),
+            contextlib.redirect_stdout(io.StringIO()),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            with self.assertRaisesRegex(OSError, "summary commit failed"):
+                benchmark.execute(options)
+        self.assertNotIn(
+            "run_finished",
+            [call.args[0] for call in failing_journal.append.call_args_list],
+        )
+        failing_journal.close.assert_called_once_with()
+
+    def test_summary_is_strictly_serialized_before_atomic_exclusive_publication(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            path = directory / "summary.json"
+            with self.assertRaises(ValueError):
+                benchmark.write_summary_exclusive(path, {"bad": float("nan")})
+            self.assertFalse(path.exists())
+            self.assertEqual(list(directory.glob(f".{path.name}.*.tmp")), [])
+
+            fsync_path = directory / "fsync-failure.json"
+            with (
+                mock.patch.object(
+                    benchmark.os,
+                    "fsync",
+                    side_effect=OSError("fsync failed"),
+                ),
+                self.assertRaisesRegex(OSError, "fsync failed"),
+            ):
+                benchmark.write_summary_exclusive(fsync_path, {"status": "pending"})
+            self.assertFalse(fsync_path.exists())
+            self.assertEqual(
+                list(directory.glob(f".{fsync_path.name}.*.tmp")), []
+            )
+
+            summary = {"status": "complete", "value": 1}
+            benchmark.write_summary_exclusive(path, summary)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")), summary)
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+            self.assertEqual(list(directory.glob(f".{path.name}.*.tmp")), [])
+            original = path.read_bytes()
+            with self.assertRaises(FileExistsError):
+                benchmark.write_summary_exclusive(path, {"status": "replacement"})
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(list(directory.glob(f".{path.name}.*.tmp")), [])
 
     def test_paired_run_schedule_guards_cross_state_entries_and_ends_managed(self):
         class Journal:
@@ -1109,6 +1898,32 @@ class DesignTests(unittest.TestCase):
                 else:
                     runner.transition.assert_not_called()
 
+    def test_failed_candidate_expectation_does_not_enter_tv_finalizer(self):
+        runner = object.__new__(benchmark.BenchmarkRun)
+        runner.options = types.SimpleNamespace(
+            cold_home=True,
+            poll_ms=25,
+            opaque_timeout_s=Decimal("6"),
+        )
+        runner.transport = types.SimpleNamespace(run=mock.Mock())
+        runner.candidate_verified = False
+        runner.trace_original = None
+        runner.starting_theme = "gallery"
+        runner.profile = {"bundle": home.SURFACE_HASHES}
+        runner.scripts = {}
+        runner.directory = None
+        runner.local_evidence = {}
+        runner.local_absences = []
+        runner.local_directories = {}
+        runner.restoration = {"attempted": False, "verified": False}
+        runner.journal = types.SimpleNamespace(append=mock.Mock())
+
+        runner.restore()
+
+        runner.transport.run.assert_not_called()
+        self.assertFalse(runner.restoration["tv_verified"])
+        self.assertIn("setup did not establish", runner.restoration["tv_reason"])
+
     def test_run_phase_journals_warmups_but_stores_only_measured_trials(self):
         class Journal:
             def __init__(self):
@@ -1172,6 +1987,39 @@ class DesignTests(unittest.TestCase):
             force_script=True,
             required_before_state="managed",
         )
+
+    def test_cold_same_state_phase_does_not_replay_cross_state_script(self):
+        for condition, state in (
+            ("managed", "managed"),
+            ("stock", "recoverable"),
+        ):
+            with self.subTest(condition=condition):
+                runner = object.__new__(benchmark.BenchmarkRun)
+                runner.options = types.SimpleNamespace(
+                    cold_home=True,
+                    warmups=1,
+                    trials=1,
+                    settle_s=Decimal("0"),
+                )
+                runner.journal = types.SimpleNamespace(append=mock.Mock())
+                runner.phases = []
+                runner.transition = mock.Mock()
+                runner.attest_condition = mock.Mock(return_value={})
+                runner.cold_home_trial = mock.Mock(return_value={})
+
+                runner.run_phase(
+                    0,
+                    0,
+                    condition,
+                    required_before_state=state,
+                )
+
+                runner.transition.assert_called_once_with(
+                    condition,
+                    "block 0 position 0",
+                    force_script=False,
+                    required_before_state=state,
+                )
 
 
 class ExistingOwnerStateTests(unittest.TestCase):
