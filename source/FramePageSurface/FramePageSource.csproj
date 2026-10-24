@@ -1,0 +1,41 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net6.0</TargetFramework>
+    <AssemblyName>Frame.PageSurface</AssemblyName>
+    <ReferenceRoot Condition="'$(ReferenceRoot)' == ''">$(MSBuildThisFileDirectory)references</ReferenceRoot>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+    <LangVersion>10</LangVersion>
+    <Deterministic>true</Deterministic>
+    <DebugType>portable</DebugType>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
+    <EnableSourceLink>false</EnableSourceLink>
+    <PathMap>$([MSBuild]::NormalizePath('$(MSBuildProjectDirectory)', '$(BaseIntermediateOutputPath)'))=/_/FramePageSurface/obj,$(MSBuildProjectDirectory)=/_/FramePageSurface</PathMap>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="FramePageSource.cs" />
+    <Compile Include="NativeAppTraversal.cs" />
+    <Compile Include="NativeContinueWatchingTraversal.cs" />
+    <Compile Include="NativeActionBinding.cs" />
+    <Compile Include="OwnedWindowInput.cs" />
+  </ItemGroup>
+  <ItemGroup>
+    <Reference Include="ViewPluginPages"><HintPath>$(ReferenceRoot)/ViewPluginPages.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Tizen.TV.Service.ViewPlugin.Page"><HintPath>$(ReferenceRoot)/Tizen.TV.Service.ViewPlugin.Page.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Tizen.TV.Service.ViewPlugin"><HintPath>$(ReferenceRoot)/Tizen.TV.Service.ViewPlugin.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Tizen.TV.Service.ViewPlugin.Common"><HintPath>$(ReferenceRoot)/Tizen.TV.Service.ViewPlugin.Common.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Tizen.TV.Service.CoBA.Common"><HintPath>$(ReferenceRoot)/Tizen.TV.Service.CoBA.Common.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Tizen.TV.Service.CoBA.Core"><HintPath>$(ReferenceRoot)/Tizen.TV.Service.CoBA.Core.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Tizen.TV.Service.CoBA.BPI"><HintPath>$(ReferenceRoot)/Tizen.TV.Service.CoBA.BPI.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Tizen.Applications.Common"><HintPath>$(ReferenceRoot)/Tizen.Applications.Common.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Tizen.NUI"><HintPath>$(ReferenceRoot)/Tizen.NUI.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Tizen.TV.FLUX"><HintPath>$(ReferenceRoot)/Tizen.TV.FLUX.dll</HintPath><Private>false</Private></Reference>
+    <Reference Include="Tizen.TV.FLUX.Component"><HintPath>$(ReferenceRoot)/Tizen.TV.FLUX.Component.dll</HintPath><Private>false</Private></Reference>
+  </ItemGroup>
+  <!-- The loader requires this filename; the assembly identity stays Frame.PageSurface. -->
+  <Target Name="CreateDeploymentArtifact" AfterTargets="Build">
+    <Copy SourceFiles="$(TargetPath)" DestinationFiles="$(TargetDir)ViewPluginPageFrameSurface.dll" />
+  </Target>
+</Project>

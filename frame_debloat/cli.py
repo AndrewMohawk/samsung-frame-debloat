@@ -530,10 +530,10 @@ def install_plan(manifest: dict[str, Any]) -> None:
     print("  2. Generate a fresh per-TV client/server certificate set on this computer.")
     print("  3. Use the tested SDB filename injection and signed archive primitive once.")
     print("  4. Start a pinned mutual-TLS root service for the current boot.")
-    print("  5. Read, hash-check and locally patch this TV's recognized Home assemblies.")
+    print("  5. Validate the packaged source-owned Home plugin and artwork against this TV.")
     for number, (description, _) in enumerate(apply_plan(manifest), 6):
         print(f" {number:2}. {description}")
-    print("  *. Replace the banner and hide the verified sponsored/recommendation rows.")
+    print("  *. Install the Home plugin and artwork with a guarded read-only mount.")
     print("  --apply is required before any TV state is changed.")
 
 
@@ -564,7 +564,7 @@ def execute_install(tv_address: str, state_root: Path | None, manifest: dict[str
     state["phase"] = "baseline_saved"
     state["identity"] = identity
     write_private_json(state_path, state)
-    print("[Home] validating and patching this TV's recognized Home assemblies locally")
+    print("[Home] validating the packaged source-owned Home plugin and artwork against this TV")
     try:
         prepare_home(transport, directory, home_dotnet)
     except BaseException:
@@ -584,7 +584,7 @@ def execute_install(tv_address: str, state_root: Path | None, manifest: dict[str
             raise
     state["phase"] = "manifest_applied"
     write_private_json(state_path, state)
-    print("[Home] installing the prepared reversible overlays")
+    print("[Home] installing the prepared Home plugin and artwork with a guarded read-only mount")
     state["phase"] = "home_commit_dispatched"
     state["home_overlay"] = "unknown"
     write_private_json(state_path, state)
@@ -674,7 +674,7 @@ def execute_local_rollback(tv_address: str, state_root: Path | None, manifest: d
     home_state = inspect_home(transport)
     state["phase"] = "rollback_dispatched"
     write_private_json(state_path, state)
-    if state.get("home_overlay") in (True, "unknown") or home_state == "managed":
+    if state.get("home_overlay") in (True, "unknown") or home_state in ("managed", "recoverable", "legacy"):
         rollback_home(transport)
     output = transport.run(baseline_rollback_command(manifest, baseline))
     if "baseline rollback completed" not in output:
@@ -1014,11 +1014,14 @@ def build_parser() -> argparse.ArgumentParser:
     uninstall.add_argument("--tv", required=True, help="one literal private IPv4 address")
     uninstall.add_argument("--state-root", type=Path)
     uninstall.add_argument("--execute", action="store_true", help="perform the verified root teardown")
-    theme = sub.add_parser("theme", help="switch the managed Home icon theme")
+    theme = sub.add_parser(
+        "theme", help="switch the managed Home between Gallery and Cinema layouts",
+        description="Switch the managed Home between Gallery and Cinema layouts and artwork.",
+    )
     theme.add_argument("--tv", required=True, help="use locally generated mTLS credentials for this private IPv4")
     theme.add_argument("--state-root", type=Path)
     theme.add_argument("--set", required=True, choices=THEMES, dest="home_theme")
-    theme.add_argument("--apply", action="store_true", help="apply the selected Home theme")
+    theme.add_argument("--apply", action="store_true", help="apply the selected Home layout and artwork")
     return parser
 
 
@@ -1048,7 +1051,7 @@ def main(argv: list[str] | None = None) -> int:
             with device_transaction_lock(args.tv, args.state_root):
                 execute_full_uninstall(args.tv, args.state_root, manifest)
         elif args.action == "theme" and not args.apply:
-            print(f"DRY RUN: theme will switch managed Home artwork to {args.home_theme}.")
+            print(f"DRY RUN: theme will switch the managed Home layout and artwork to {args.home_theme}.")
         elif args.action == "theme":
             with device_transaction_lock(args.tv, args.state_root):
                 execute_home_theme(args.tv, args.state_root, manifest, args.home_theme)

@@ -8,10 +8,10 @@ The installer makes no TV connection without `--apply`. A modifying run stops be
 - Public model, firmware, or operating-system identity is missing, malformed, or oversized.
 - The SDB banner is malformed or its model differs from the public identity.
 - The SDB platform or CPU architecture differs from Tizen 9.0 and ARMv7.
-- A packaged helper or patcher hash differs.
+- A packaged helper or Home payload hash differs.
 - TCP 26446 already belongs to an unrecognized service.
 - Local credentials are incomplete or have unsafe permissions.
-- The stock Home assembly or native-image hash differs.
+- The source-owned plugin or artwork hash differs, required Home surface paths are unavailable, or the managed plugin loader path already exists.
 - A task-owned persistent directory already exists.
 
 ## Transaction evidence
@@ -23,7 +23,7 @@ Private state is stored under `~/.local/share/samsung-frame-debloat/TV_IP/` by d
 - `bootstrap-state.json`, used only to clean interrupted staging and recover current-boot root without replacing the install journal.
 - `home-stage.json`, the exact random Home upload path used to remove an interrupted pre-commit stage safely.
 - `baseline.json`, containing the original application flags and whether each blocker or mask existed before the run.
-- The owner's original Home assemblies and the locally generated Gallery and Cinema pairs.
+- The Home source and payload evidence required by the recorded transaction. Earlier private installations also retain the owner's original Home assemblies and generated Gallery/Cinema pairs for guarded rollback.
 
 Do not publish or share this directory.
 
@@ -35,7 +35,7 @@ An SDB close or network timeout after dispatch is not proof that a command faile
 
 ## Rollback
 
-Baseline rollback validates every application row, blocker, and mask before its first baseline mutation. Drift stops rollback without making those baseline changes. The Home rollback verifies the exact managed script and stock native-image backup before removing mounts or restoring the native image.
+Baseline rollback validates every application row, blocker, and mask before its first baseline mutation. Drift stops rollback without making those baseline changes. The Home rollback verifies the exact managed scripts, plugin payload and recorded original artwork and theme files before removing the plugin mount and owned loader file. It restores the recorded originals. An earlier private patched-assembly state uses its separate guarded script and verified stock native-image backup.
 
 The current-boot root service remains available after rollback so recovery can be inspected.
 
@@ -51,10 +51,20 @@ Bootstrap staging is mode 0700 and the staged server key is mode 0600. A later b
 
 The clean-device installer requires both Remote PC runtime mask paths to be absent in the captured baseline. It refuses preexisting runtime masks because `/run` is cleared at reboot and their original state could not be restored honestly after a changed boot.
 
-After a reboot, run `recover-root --apply` before status or rollback. It reuses the pinned certificates and keeps `install-state.json` and `baseline.json` intact. Home rollback accepts the fully active overlay, the expected rebooted state with its mounts gone, and independently verified partial rollback states.
+After a reboot, run `recover-root --apply` before status or rollback. It reuses the pinned certificates and keeps `install-state.json` and `baseline.json` intact. Home rollback recognizes the active plugin mount, the expected rebooted state with its mount gone, and guarded partial rollback states. This recovery recognition does not prove that the new page starts automatically after reboot.
 
-If Home setup stops after creating `/opt/frame-managed-home-2025`, do not delete it manually. It may contain the only verified backup of `CompTerra.ni.dll`. Use the recorded hashes and root recovery transport to reconcile it first.
+For an earlier private patched-assembly installation, if Home setup stops after creating `/opt/frame-managed-home-2025`, do not delete it manually. It may contain the only verified backup of `CompTerra.ni.dll`. Use the recorded hashes and root recovery transport to reconcile it first.
+
+## Source-owned Home page boundary
+
+The new Home page is an owner-built NUI plugin loaded through Samsung's native page plugin mechanism. Its visible Gallery and Cinema trees are source-owned. It reuses Samsung's native page models and entity data, validates component identities, and dispatches selections through the existing native action route. Samsung's left navigation rail remains available; Art Mode and SmartThings were user-confirmed working on the reference TV.
+
+The repository installer completed a live migration of the owned reference TV from its recorded legacy Home overlay to this source-owned plugin. The resulting managed state passed verification.
+
+Live tests on that TV opened the HBO Max profile chooser, opened the Live TV tuner screen, resumed *Slow Horses* at its saved position, and performed a real Gallery-to-Cinema switch. These were same-boot checks. They do not establish every app, every resume target, reboot or physical power-cycle persistence, another device's compatibility, or compatibility with another firmware.
+
+The wheel packages the plugin's own assembly, Gallery artwork and Live TV icon. Proprietary Samsung reference assemblies and debug symbols are excluded from the distributable. Existing patched-assembly Home states and their native-image backups still require their recorded recovery path; do not delete them merely because the plugin has its own loader.
 
 ## Evidence boundary
 
-The underlying stages worked on one owned TV. This combined installer and its full-uninstall transaction are locally tested and remain experimental until a second compatible television completes install, changed-boot verification, guarded rollback, interruption recovery, and uninstall. Offline tests cannot prove another firmware's final systemd state strings, Home assembly compatibility, or SDB receipt visibility after teardown. The runtime gates allow other model and firmware identities, but compatibility is established only when every capability, path, hash, baseline, and postcondition check succeeds.
+The repository installer has one live migration result on the owned reference model and firmware. It has not completed a clean install on a second device or any live run on another firmware. The full-uninstall transaction remains covered only by offline tests. This release remains experimental until a second compatible television completes install, changed-boot verification, guarded rollback, interruption recovery, and uninstall. Offline tests cannot prove another firmware's final systemd state strings, native page API compatibility, or SDB receipt visibility after teardown. The runtime gates can accept other model and firmware identities, but passing capability, path, hash, baseline and postcondition checks does not replace physical validation of the native page and recovery lifecycle. Broad firmware compatibility is not established.

@@ -165,6 +165,31 @@ class CliTests(unittest.TestCase):
         bootstrap.assert_not_called()
         self.assertIn("DRY RUN", output.getvalue())
 
+    def test_install_dry_run_describes_packaged_home_surface(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            self.assertEqual(cli.main(["install", "--tv", "192.168.1.50"]), 0)
+        plan = output.getvalue()
+        self.assertIn("packaged source-owned Home plugin and artwork", plan)
+        self.assertIn("guarded read-only mount", plan)
+        self.assertIn("current boot", plan)
+        for obsolete_claim in ("locally patch", "CompHome", "Terra", "banner"):
+            self.assertNotIn(obsolete_claim, plan)
+
+    def test_theme_help_and_dry_run_describe_home_layouts(self):
+        help_output = io.StringIO()
+        with contextlib.redirect_stdout(help_output), self.assertRaises(SystemExit) as exited:
+            cli.main(["theme", "--help"])
+        self.assertEqual(exited.exception.code, 0)
+        self.assertIn("Gallery and Cinema layouts", help_output.getvalue())
+        self.assertNotIn("icon theme", help_output.getvalue())
+        output = io.StringIO()
+        with mock.patch.object(cli, "execute_home_theme") as apply, contextlib.redirect_stdout(output):
+            result = cli.main(["theme", "--tv", "192.168.1.50", "--set", "cinema"])
+        self.assertEqual(result, 0)
+        apply.assert_not_called()
+        self.assertIn("Home layout and artwork to cinema", output.getvalue())
+
     def test_uninstall_is_offline_dry_run_by_default(self):
         output = io.StringIO()
         with mock.patch.object(cli, "fetch_identity") as identity, mock.patch.object(
@@ -433,13 +458,51 @@ class CliTests(unittest.TestCase):
                 cli, "local_tls_transport", return_value=(FakeTransport(), directory.resolve())
             ), mock.patch.object(
                 cli, "expected_recovery_asset_hashes", return_value=valid_state(manifest, identity)["asset_hashes"]
-            ), mock.patch.object(cli, "inspect_home", side_effect=lambda *_: events.append("inspect") or "active"), mock.patch.object(
+            ), mock.patch.object(cli, "inspect_home", side_effect=lambda *_: events.append("inspect") or "managed"), mock.patch.object(
                 cli, "rollback_home", side_effect=lambda *_: events.append("home")
             ), contextlib.redirect_stdout(io.StringIO()):
                 cli.execute_local_rollback("192.168.1.50", Path(temporary) / "state", manifest)
             state = json.loads(state_path.read_text())
         self.assertEqual(events[:3], ["preflight", "inspect", "home"])
         self.assertEqual(state["phase"], "rolled_back_current_boot")
+
+    def test_rollback_uses_inspected_home_state_when_journal_has_no_overlay(self):
+        manifest = cli.load_manifest()
+        identity = {
+            "model": manifest["tested_reference"]["model"],
+            "firmware": manifest["tested_reference"]["firmware"],
+            "operating_system": manifest["target"]["operating_system"],
+        }
+        for home_state in ("managed", "recoverable", "legacy", "absent"):
+            with self.subTest(home_state=home_state), tempfile.TemporaryDirectory() as temporary:
+                state_root = Path(temporary) / "state"
+                directory = state_root.resolve() / "192.168.1.50"
+                directory.mkdir(parents=True)
+                (directory / "baseline.json").write_text(json.dumps(valid_baseline(manifest)))
+                state = valid_state(manifest, identity, "failed_during_home_install")
+                state["home_overlay"] = False
+                state_path = directory / "install-state.json"
+                state_path.write_text(json.dumps(state))
+                transport = mock.Mock()
+                transport.run.side_effect = [
+                    "baseline rollback preflight ok\n",
+                    "baseline rollback completed\n",
+                ]
+                with mock.patch.object(cli, "fetch_identity", return_value=identity), mock.patch.object(
+                    cli, "local_tls_transport", return_value=(transport, directory)
+                ), mock.patch.object(
+                    cli, "expected_recovery_asset_hashes", return_value=state["asset_hashes"]
+                ), mock.patch.object(cli, "cleanup_home_stage"), mock.patch.object(
+                    cli, "inspect_home", return_value=home_state
+                ), mock.patch.object(cli, "rollback_home") as rollback, contextlib.redirect_stdout(io.StringIO()):
+                    cli.execute_local_rollback("192.168.1.50", state_root, manifest)
+                if home_state == "absent":
+                    rollback.assert_not_called()
+                else:
+                    rollback.assert_called_once_with(transport)
+                final = json.loads(state_path.read_text())
+                self.assertEqual(final["phase"], "rolled_back_current_boot")
+                self.assertFalse(final["home_overlay"])
 
     def test_full_uninstall_requires_completed_rollback_before_network(self):
         manifest = cli.load_manifest()

@@ -50,9 +50,30 @@ jobs:
               assert any(name.endswith("/share/doc/samsung-frame-debloat/NOTICE.md") for name in names)
               assert "frame_debloat/licenses/ArchiveRoot-UNLICENSE.txt" in names
               assert "frame_debloat/licenses/Mono.Cecil-LICENSE.txt" in names
+              surface_assets = {
+                  "frame_debloat/home_surface/ViewPluginPageFrameSurface.dll",
+                  "frame_debloat/home_surface/gallery-artwork.jpg",
+                  "frame_debloat/home_surface/live-tv.png",
+              }
+              assert surface_assets.issubset(names), surface_assets.difference(names)
+              assert not any(name.lower().endswith(".pdb") for name in names)
               assert not any(name.endswith((".key", ".crt")) for name in names)
-              samsung_assemblies = {"CompHome.dll", "CompTerra.dll", "CompTerra.ni.dll"}
-              assert not any(Path(name).name in samsung_assemblies for name in names)
+              samsung_assemblies = {
+                  "CompHome.dll", "CompTerra.dll", "CompTerra.ni.dll",
+                  "ViewPluginPages.dll",
+                  "Tizen.TV.Service.ViewPlugin.Page.dll",
+                  "Tizen.TV.Service.ViewPlugin.dll",
+                  "Tizen.TV.Service.ViewPlugin.Common.dll",
+                  "Tizen.TV.Service.CoBA.Common.dll",
+                  "Tizen.TV.Service.CoBA.Core.dll",
+                  "Tizen.TV.Service.CoBA.BPI.dll",
+                  "Tizen.Applications.Common.dll",
+                  "Tizen.NUI.dll",
+                  "Tizen.TV.FLUX.dll",
+                  "Tizen.TV.FLUX.Component.dll",
+              }
+              forbidden_assemblies = {name.casefold() for name in samsung_assemblies}
+              assert not any(Path(name).name.casefold() in forbidden_assemblies for name in names)
               forbidden = ("baseline.json", "install-state.json", "bootstrap-state.json", "uninstall-receipt.json")
               assert not any(item in name for name in names for item in forbidden)
           PY

@@ -1,4 +1,4 @@
-"""Patch the owner's exact Home assemblies and install reversible overlays."""
+"""Install the source-owned Frame Home surface; recognize legacy overlays for rollback."""
 
 from __future__ import annotations
 
@@ -9,18 +9,16 @@ import json
 import os
 import secrets
 import shlex
-import shutil
-import subprocess
 import tarfile
 from pathlib import Path
+from importlib import resources
 
 from .transport import TlsRootTransport
 
 
-PATCHER = Path(__file__).resolve().parent / "home_patcher"
 THEME_ARCHIVE = Path(__file__).resolve().parent / "home_themes.tar.gz"
-PERSISTENT = "/opt/frame-managed-home-2025"
-RUNTIME = "/run/frame-owner-home-2025"
+LEGACY_PERSISTENT = "/opt/frame-managed-home-2025"
+LEGACY_RUNTIME = "/run/frame-owner-home-2025"
 HOME_DLL = "/opt/usr/apps/com.samsung.tv.coba.newhome/shared/res/CompHome.dll"
 LEGACY_HOME_DLL = "/usr/apps/com.samsung.tv.coba.newhome/shared/res/CompHome.dll"
 TERRA_DLL = "/opt/usr/apps/com.samsung.tv.ContentsBrowser/shared/res/CompTerra.dll"
@@ -44,18 +42,8 @@ LEGACY_PATCHED_HASHES = {
     "CompHome.dll": "113515e6cb671a3421abe07d00ea0ac4ab03ea8be493db04f634756ea6076ce6",
     "CompTerra.dll": "ae9d9b5c3e7d0da0a933a9764aead1f80ba0e37a982752493cf3dc11b2ce9bc4",
 }
+LEGACY_BANNER_SHA256 = "b76aa0941ca6f3ef2d62607331edb44d02c68f3999e8fec13104b8b09c3e20f8"
 LEGACY_ROLLBACK_SHA256 = "8887ef63866631eec82aabd654fe20110eb3091fe24a6ebf0cb29ca1029782e2"
-PATCHER_HASHES = {
-    "Mono.Cecil.Mdb.dll": "28cb367972bdc1cd43e4006306af2fd96d37f4ed4b239ee90e1dc7237a93af7f",
-    "Mono.Cecil.Pdb.dll": "a332332633fbcb20e8d50e49b4db7bd1557721417122cf0c5f4c42f2332391d0",
-    "Mono.Cecil.Rocks.dll": "bf992f3dce364ebcc3200fa7832ef07e20b4e2dbc3a8a6213ce44e3d239db984",
-    "Mono.Cecil.dll": "831dca77470d85cb6ffbea3072daa7a3df5b7c9fcfd9c3f43674a9be99d4bfcf",
-    "OwnerBanner.dll": "647f1b87040252c2173ba6b298115c1ef886139d0f801cfcccff0325566ffc45",
-    "Patcher.deps.json": "80b2607b5589dd1db84bce20f810581da2a957065e370573b857a5fb29a58a1d",
-    "Patcher.dll": "2462cde916347c6cb723fe1a5cc37151eddf43da14ad3b58fb737b0444f5e515",
-    "Patcher.runtimeconfig.json": "97c9700542b659150b230c3578b29530fd76ab01ec66a92cd16945e0245713df",
-    "banner.png": "b76aa0941ca6f3ef2d62607331edb44d02c68f3999e8fec13104b8b09c3e20f8",
-}
 THEMES = ("gallery", "cinema")
 THEME_STORE_IDS = (
     "3202301029760",
@@ -80,10 +68,6 @@ STOCK_ICON_HASHES = {
     "3201901017640/104x104.png": "a8bdb7b9c5357873f18756ff716ea60e4283b497d53a349f6ccf5a1c3726a7e5",
     "3201601007625/152x152.png": "a4bea374b3e2ded04546f9cfbf920ef22ff7d658060ed0278a37ee60c8c3870f",
     "3201601007625/104x104.png": "b79874e71360c1a44e799722abe071970f52183c6bc7fa525f30a09f659365ca",
-}
-REFERENCE_PATHS = {
-    "Tizen.TV.Service.CoBA.Common.dll": "/usr/share/dotnet.tizen/tvappapi/Tizen.TV.Service.CoBA.Common.dll",
-    "Tizen.TV.Service.CoBA.Core.dll": "/usr/share/dotnet.tizen/tvappapi/Tizen.TV.Service.CoBA.Core.dll",
 }
 
 
@@ -164,32 +148,6 @@ def _assembly_hash_checks(prefix: str, theme: str) -> str:
     )
 
 
-def _assembly_overlay_lines() -> str:
-    targets = {"CompHome.dll": HOME_DLL, "CompTerra.dll": TERRA_DLL}
-    lines = []
-    for name, target in targets.items():
-        lines.extend(
-            [
-                'case "$theme" in',
-                f"  gallery) expected={THEME_PATCHED_HASHES['gallery'][name]} ;;",
-                f"  cinema) expected={THEME_PATCHED_HASHES['cinema'][name]} ;;",
-                "esac",
-                f'source="$p/assemblies/$theme/{name}"',
-                f'target={shlex.quote(target)}',
-                'if awk -v p="$target" \'$2==p {f=1} END {exit !f}\' /proc/mounts; then',
-                '  test "$(sha256sum "$target" | cut -d\' \' -f1)" = "$expected"',
-                '  awk -v p="$target" \'$2==p && $4 ~ /(^|,)ro(,|$)/ {f=1} END {exit !f}\' /proc/mounts',
-                '  same_inode "$source" "$target"',
-                "else",
-                f'  test "$(sha256sum "$target" | cut -d\' \' -f1)" = {STOCK_HASHES[name]}',
-                '  mount --bind "$source" "$target"',
-                '  mount -o remount,bind,ro,nosuid,nodev "$target"',
-                '  test "$(sha256sum "$target" | cut -d\' \' -f1)" = "$expected"',
-                '  same_inode "$source" "$target"',
-                "fi",
-            ]
-        )
-    return "\n".join(lines)
 
 
 def _assembly_unmount_lines() -> str:
@@ -199,32 +157,6 @@ def _assembly_unmount_lines() -> str:
     )
 
 
-def _icon_overlay_lines() -> str:
-    assets = theme_assets()
-    lines = ["same_inode() { test \"$(stat -c '%d:%i' \"$1\")\" = \"$(stat -c '%d:%i' \"$2\")\"; }"]
-    for relative, target, stock_hash in _theme_overlays():
-        gallery_hash = _sha(assets[f"gallery/{relative}"])
-        cinema_hash = _sha(assets[f"cinema/{relative}"])
-        lines.extend(
-            [
-                'case "$theme" in',
-                f"  gallery) expected={gallery_hash} ;;",
-                f"  cinema) expected={cinema_hash} ;;",
-                "esac",
-                f'source="$r/theme/$theme/{relative}"',
-                f'target={shlex.quote(target)}',
-                'if awk -v p="$target" \'$2==p {f=1} END {exit !f}\' /proc/mounts; then',
-                '  test "$(sha256sum "$target" | cut -d\' \' -f1)" = "$expected"',
-                '  same_inode "$source" "$target"',
-                "else",
-                f'  test "$(sha256sum "$target" | cut -d\' \' -f1)" = {stock_hash}',
-                '  mount --bind "$source" "$target"',
-                '  mount -o remount,bind,ro,nosuid,nodev "$target"',
-                '  test "$(sha256sum "$target" | cut -d\' \' -f1)" = "$expected"',
-                "fi",
-            ]
-        )
-    return "\n".join(lines)
 
 
 def _icon_unmount_lines() -> str:
@@ -252,6 +184,9 @@ def _icon_inspect_lines() -> str:
                 f'target={shlex.quote(target)}',
                 'if awk -v p="$target" \'$2==p {f=1} END {exit !f}\' /proc/mounts; then',
                 '  test "$(sha256sum "$target" | cut -d\' \' -f1)" = "$expected"',
+                '  one_mount "$target"',
+                '  awk -v p="$target" \'$2==p && $4 ~ /(^|,)ro(,|$)/ {n++} END {exit n!=1}\' /proc/mounts',
+                f'  same_inode "{LEGACY_RUNTIME}/theme/$theme/{relative}" "$target"',
                 "else",
                 f'  test "$(sha256sum "$target" | cut -d\' \' -f1)" = {stock_hash}',
                 "fi",
@@ -300,36 +235,20 @@ def cleanup_home_stage(transport: TlsRootTransport, state_directory: Path) -> No
         return
     quoted = shlex.quote(stage)
     transport.run(
-        f"set -eu; if test -e {shlex.quote(PERSISTENT)}; then test ! -e {quoted}; "
+        f"set -eu; test ! -e {shlex.quote(MUTATION_LOCK)}; test ! -L {shlex.quote(MUTATION_LOCK)}; "
+        f"test ! -e {quoted}/.mutation-running; test ! -L {quoted}/.mutation-running; "
+        f"if test -e {shlex.quote(PERSISTENT)} || test -e {shlex.quote(LEGACY_PERSISTENT)}; then test ! -e {quoted}; "
         f"else rm -rf -- {quoted}; fi"
     )
 
 
-def verify_patcher() -> None:
-    for name, expected in PATCHER_HASHES.items():
-        if _sha((PATCHER / name).read_bytes()) != expected:
-            raise HomeError(f"Home patcher asset failed its hash check: {name}")
 
 
-def preflight_host(dotnet: str = "dotnet") -> str:
-    verify_patcher()
-    executable = shutil.which(dotnet) or (dotnet if Path(dotnet).is_file() else None)
-    if executable is None:
-        raise HomeError(".NET 8 is required on the computer for the exact Home patch")
-    try:
-        runtimes = subprocess.run(
-            [executable, "--list-runtimes"], capture_output=True, text=True, check=True
-        ).stdout
-    except subprocess.CalledProcessError as exc:
-        raise HomeError("could not inspect the local .NET runtime") from exc
-    if not any(f"Microsoft.NETCore.App {version}." in runtimes for version in (8, 9, 10)):
-        raise HomeError("the computer does not have a compatible .NET runtime")
-    return executable
 
 
 def read_remote_file(transport: TlsRootTransport, path: str, limit: int = 8 * 1024 * 1024) -> bytes:
     command = (
-        "set -eu; size=$(stat -c %s " + shlex.quote(path) + "); "
+        "set -eu; test -f " + shlex.quote(path) + "; test ! -L " + shlex.quote(path) + "; size=$(stat -c %s " + shlex.quote(path) + "); "
         + f"test \"$size\" -le {limit}; base64 " + shlex.quote(path)
     )
     encoded = "".join(transport.run(command).split())
@@ -344,7 +263,9 @@ def read_remote_file(transport: TlsRootTransport, path: str, limit: int = 8 * 10
 
 def write_remote_file(transport: TlsRootTransport, path: str, data: bytes) -> None:
     temporary = path + ".part"
-    transport.run(f"set -eu; test ! -e {shlex.quote(temporary)}; umask 077; : > {shlex.quote(temporary)}")
+    transport.run(f"set -eu; test ! -e {shlex.quote(temporary)}; test ! -L {shlex.quote(temporary)}; "
+                  f"test ! -L {shlex.quote(path)}; if test -e {shlex.quote(path)}; then test -f {shlex.quote(path)}; fi; "
+                  f"umask 077; : > {shlex.quote(temporary)}")
     encoded = base64.b64encode(data).decode("ascii")
     try:
         for offset in range(0, len(encoded), 32768):
@@ -357,7 +278,8 @@ def write_remote_file(transport: TlsRootTransport, path: str, data: bytes) -> No
             + shlex.quote(temporary)
             + " | cut -d' ' -f1)\" = "
             + shlex.quote(_sha(data))
-            + "; mv "
+            + "; test ! -L " + shlex.quote(path)
+            + "; if test -e " + shlex.quote(path) + "; then test -f " + shlex.quote(path) + "; fi; mv -T "
             + shlex.quote(temporary)
             + " "
             + shlex.quote(path)
@@ -380,48 +302,9 @@ app_launcher -s com.samsung.tv.home.media -u 5001
 """
 
 
-def home_apply_script() -> str:
-    theme_cases = "\n".join(
-        f"  {theme})\n{_theme_hash_checks('$p', theme)}\n{_assembly_hash_checks('$p', theme)}\n    ;;"
-        for theme in THEMES
-    )
-    icon_overlays = _icon_overlay_lines()
-    assembly_overlays = _assembly_overlay_lines()
-    return f"""#!/bin/sh
-set -eu
-p={PERSISTENT}
-r={RUNTIME}
-test \"$(sha256sum $p/banner.png | cut -d' ' -f1)\" = {PATCHER_HASHES['banner.png']}
-theme=$(cat "$p/theme")
-case "$theme" in
-{theme_cases}
-  *) exit 78 ;;
-esac
-mkdir -p "$r"
-cp "$p/banner.png" "$r/banner.png"
-chmod 644 "$r/banner.png"
-chsmack -a _ "$r" "$r/banner.png"
-if test -e "$r/theme"; then
-  test "$(readlink "$r/theme/current")" = "$theme"
-else
-  mkdir -p "$r/theme"
-  cp -R "$p/themes/$theme" "$r/theme/$theme"
-  ln -s "$theme" "$r/theme/current"
-  chmod 755 "$r/theme" "$r/theme/$theme"
-  chsmack -a User::Home "$r/theme" "$r/theme/$theme" "$r/theme/current"
-  for store in "$r/theme/$theme"/*; do
-    chmod 755 "$store"
-    chsmack -a User::Home "$store"
-    for icon in "$store"/*; do chmod 644 "$icon"; chsmack -a User::Home "$icon"; done
-  done
-fi
-{icon_overlays}
-{assembly_overlays}
-{_restart_home()}printf 'home overlay active\\n'
-"""
 
 
-def home_rollback_script() -> str:
+def legacy_themed_home_rollback_script() -> str:
     icon_unmounts = _icon_unmount_lines()
     assembly_unmounts = _assembly_unmount_lines()
     theme_cases = "\n".join(
@@ -430,8 +313,8 @@ def home_rollback_script() -> str:
     )
     return f"""#!/bin/sh
 set -eu
-backup={PERSISTENT}/CompTerra.ni.dll.stock
-theme=$(cat {PERSISTENT}/theme)
+backup={LEGACY_PERSISTENT}/CompTerra.ni.dll.stock
+theme=$(cat {LEGACY_PERSISTENT}/theme)
 case "$theme" in
 {theme_cases}
   *) exit 78 ;;
@@ -463,9 +346,9 @@ def legacy_home_rollback_script() -> str:
     icon_unmounts = _icon_unmount_lines()
     return f"""#!/bin/sh
 set -eu
-backup={PERSISTENT}/CompTerra.ni.dll.stock
-test \"$(sha256sum {PERSISTENT}/CompHome.dll | cut -d' ' -f1)\" = {LEGACY_PATCHED_HASHES['CompHome.dll']}
-test \"$(sha256sum {PERSISTENT}/CompTerra.dll | cut -d' ' -f1)\" = {LEGACY_PATCHED_HASHES['CompTerra.dll']}
+backup={LEGACY_PERSISTENT}/CompTerra.ni.dll.stock
+test \"$(sha256sum {LEGACY_PERSISTENT}/CompHome.dll | cut -d' ' -f1)\" = {LEGACY_PATCHED_HASHES['CompHome.dll']}
+test \"$(sha256sum {LEGACY_PERSISTENT}/CompTerra.dll | cut -d' ' -f1)\" = {LEGACY_PATCHED_HASHES['CompTerra.dll']}
 mounted=
 for candidate in {shlex.quote(HOME_DLL)} {shlex.quote(LEGACY_HOME_DLL)}; do
   if awk -v p=\"$candidate\" '$2==p{{f=1}}END{{exit !f}}' /proc/mounts; then
@@ -499,187 +382,44 @@ if test -e \"$backup\"; then mv \"$backup\" {TERRA_NATIVE}; fi
 """
 
 
-def _prepared_home_paths(state_directory: Path) -> tuple[Path, Path]:
-    return state_directory / "home" / "source", state_directory / "home" / "patched"
 
 
-def prepare_home(transport: TlsRootTransport, state_directory: Path, dotnet: str = "dotnet") -> None:
-    """Fetch and patch a recognized Home profile without changing TV state."""
-    executable = preflight_host(dotnet)
-
-    source, patched = _prepared_home_paths(state_directory)
-    source.mkdir(parents=True, exist_ok=True, mode=0o700)
-    source.chmod(0o700)
-    if patched.exists():
-        raise HomeError(f"refusing to replace existing patch output: {patched}")
-    files = {"CompHome.dll": HOME_DLL, "CompTerra.dll": TERRA_DLL, **REFERENCE_PATHS}
-    for name, remote in files.items():
-        data = read_remote_file(transport, remote)
-        if name in STOCK_HASHES and _sha(data) != STOCK_HASHES[name]:
-            raise HomeError(f"stock Home assembly hash mismatch: {name}")
-        target = source / name
-        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb") as stream:
-            stream.write(data)
-
-    try:
-        patcher_environment = os.environ.copy()
-        patcher_environment["DOTNET_ROLL_FORWARD"] = "Major"
-        for theme in THEMES:
-            subprocess.run(
-                [executable, str(PATCHER / "Patcher.dll"), str(source), str(patched / theme), theme],
-                cwd=PATCHER,
-                env=patcher_environment,
-                check=True,
-            )
-    except subprocess.CalledProcessError as exc:
-        raise HomeError("the exact Home patcher failed") from exc
-    for theme, hashes in THEME_PATCHED_HASHES.items():
-        for name, expected in hashes.items():
-            if _sha((patched / theme / name).read_bytes()) != expected:
-                raise HomeError(f"patched {theme} Home assembly hash mismatch: {name}")
-
-    target_check = f"""set -eu
-test ! -e {shlex.quote(PERSISTENT)}
-for target in {shlex.quote(HOME_DLL)} {shlex.quote(TERRA_DLL)}; do
-  ! awk -v p="$target" '$2==p{{found=1}} END{{exit found ? 0 : 1}}' /proc/mounts
-done
-test "$(sha256sum {TERRA_NATIVE} | cut -d' ' -f1)" = {STOCK_HASHES['CompTerra.ni.dll']}
-printf 'Home target preflight verified\n'
-"""
-    if "Home target preflight verified" not in transport.run(target_check):
-        raise HomeError("Home target preflight returned an unexpected result")
 
 
-def install_prepared_home(transport: TlsRootTransport, state_directory: Path) -> None:
-    """Commit a previously validated Home profile as reversible overlays."""
-    source, patched = _prepared_home_paths(state_directory)
-    for name in ("CompHome.dll", "CompTerra.dll"):
-        if not (source / name).is_file() or _sha((source / name).read_bytes()) != STOCK_HASHES[name]:
-            raise HomeError(f"prepared stock Home assembly hash mismatch: {name}")
-        for theme in THEMES:
-            if not (patched / theme / name).is_file() or _sha((patched / theme / name).read_bytes()) != THEME_PATCHED_HASHES[theme][name]:
-                raise HomeError(f"prepared {theme} Home assembly hash mismatch: {name}")
-
-    stage = f"/opt/frame-debloat-home-stage-{secrets.token_hex(6)}"
-    _home_stage_journal(state_directory, stage, False)
-    transport.run(f"set -eu; test ! -e {shlex.quote(PERSISTENT)}; mkdir -m 700 {shlex.quote(stage)}")
-    payloads = {
-        "banner.png": (PATCHER / "banner.png").read_bytes(),
-        "theme": b"gallery\n",
-        "home-apply.sh": home_apply_script().encode("utf-8"),
-        "home-rollback.sh": home_rollback_script().encode("utf-8"),
-    }
-    payloads.update(
-        {
-            f"assemblies/{theme}/{name}": (patched / theme / name).read_bytes()
-            for theme in THEMES
-            for name in ("CompHome.dll", "CompTerra.dll")
-        }
-    )
-    payloads.update({f"themes/{name}": data for name, data in theme_assets().items()})
-    try:
-        for name, data in payloads.items():
-            parent = (stage + "/" + name).rsplit("/", 1)[0]
-            transport.run(f"mkdir -p {shlex.quote(parent)}")
-            write_remote_file(transport, f"{stage}/{name}", data)
-        checks = "\n".join(
-            f"test \"$(sha256sum {shlex.quote(stage + '/' + name)} | cut -d' ' -f1)\" = {shlex.quote(_sha(data))}"
-            for name, data in payloads.items()
-        )
-        action = f"""set -eu
-{checks}
-test \"$(sha256sum {TERRA_NATIVE} | cut -d' ' -f1)\" = {STOCK_HASHES['CompTerra.ni.dll']}
-installed=0
-native_moved=0
-cleanup() {{
-  rc=$?
-  trap - EXIT
-  if test "$rc" -ne 0; then
-    set +e
-{_icon_unmount_lines()}
-    for target in {shlex.quote(TERRA_DLL)} {shlex.quote(HOME_DLL)}; do
-      if awk -v p="$target" '$2==p{{f=1}}END{{exit !f}}' /proc/mounts; then umount "$target" || true; fi
-    done
-    if test "$native_moved" = 1 && test -e {PERSISTENT}/CompTerra.ni.dll.stock && test ! -e {TERRA_NATIVE}; then
-      mv {PERSISTENT}/CompTerra.ni.dll.stock {TERRA_NATIVE} || true
-    fi
-    rm -rf -- {RUNTIME}
-    if test "$installed" = 1; then rm -rf -- {PERSISTENT}; fi
-{_restart_home()}  fi
-  exit "$rc"
-}}
-trap cleanup EXIT
-mv {shlex.quote(stage)} {shlex.quote(PERSISTENT)}
-installed=1
-chmod 700 {PERSISTENT}/home-apply.sh {PERSISTENT}/home-rollback.sh
-chmod 644 {PERSISTENT}/banner.png {PERSISTENT}/theme {PERSISTENT}/assemblies/*/*.dll
-chsmack -a _ {PERSISTENT} {PERSISTENT}/banner.png {PERSISTENT}/theme {PERSISTENT}/assemblies {PERSISTENT}/assemblies/* {PERSISTENT}/assemblies/*/*.dll
-chsmack -a User::Home {PERSISTENT}/themes
-for theme_dir in {PERSISTENT}/themes/*; do
-  chmod 755 "$theme_dir"; chsmack -a User::Home "$theme_dir"
-  for store in "$theme_dir"/*; do
-    chmod 755 "$store"; chsmack -a User::Home "$store"
-    for icon in "$store"/*.png; do chmod 644 "$icon"; chsmack -a User::Home "$icon"; done
-  done
-done
-mv {TERRA_NATIVE} {PERSISTENT}/CompTerra.ni.dll.stock
-native_moved=1
-/bin/cat {PERSISTENT}/home-apply.sh | /bin/sh
-test \"$(sha256sum {HOME_DLL} | cut -d' ' -f1)\" = {THEME_PATCHED_HASHES['gallery']['CompHome.dll']}
-test \"$(sha256sum {TERRA_DLL} | cut -d' ' -f1)\" = {THEME_PATCHED_HASHES['gallery']['CompTerra.dll']}
-test ! -e {TERRA_NATIVE}
-trap - EXIT
-printf 'Home overlay postconditions verified\\n'
-"""
-        output = transport.run(action)
-        if "Home overlay postconditions verified" not in output:
-            raise HomeError("Home overlay returned an unexpected result")
-        _home_stage_journal(state_directory, stage, True)
-    except BaseException:
-        try:
-            transport.run(f"test -e {shlex.quote(PERSISTENT)} || rm -rf -- {shlex.quote(stage)}")
-        except BaseException:
-            pass
-        raise
 
 
-def install_home(transport: TlsRootTransport, state_directory: Path, dotnet: str = "dotnet") -> None:
-    """Prepare and commit Home; retained as a compatibility wrapper."""
-    prepare_home(transport, state_directory, dotnet)
-    install_prepared_home(transport, state_directory)
 
 
-def inspect_home(transport: TlsRootTransport) -> str:
-    expected_rollback = _sha(home_rollback_script().encode("utf-8"))
+def _inspect_legacy_home(transport: TlsRootTransport) -> str:
+    expected_rollback = _sha(legacy_themed_home_rollback_script().encode("utf-8"))
     theme_cases = "\n".join(
-        f"  {theme})\n{_theme_hash_checks(PERSISTENT, theme)}\n{_assembly_hash_checks(PERSISTENT, theme)}\n"
+        f"  {theme})\n{_theme_hash_checks(LEGACY_PERSISTENT, theme)}\n{_assembly_hash_checks(LEGACY_PERSISTENT, theme)}\n"
         f"    home_hash={THEME_PATCHED_HASHES[theme]['CompHome.dll']}; terra_hash={THEME_PATCHED_HASHES[theme]['CompTerra.dll']}\n    ;;"
         for theme in THEMES
     )
     legacy_theme_cases = "\n".join(
-        f"  {theme})\n{_theme_hash_checks(PERSISTENT, theme)}\n    ;;"
+        f"  {theme})\n{_theme_hash_checks(LEGACY_PERSISTENT, theme)}\n    ;;"
         for theme in THEMES
     )
     icon_inspection = _icon_inspect_lines()
-    command = f"""set -eu
-if test ! -e {PERSISTENT}; then
+    command = _surface_header() + _legacy_mount_guards() + f"""set -eu
+if test ! -e {LEGACY_PERSISTENT}; then
   for target in {shlex.quote(HOME_DLL)} {shlex.quote(TERRA_DLL)}; do
     ! awk -v p="$target" '$2==p{{found=1}} END{{exit found ? 0 : 1}}' /proc/mounts
   done
-  test ! -e {RUNTIME}
+  test ! -e {LEGACY_RUNTIME}
   test \"$(sha256sum {TERRA_NATIVE} | cut -d' ' -f1)\" = {STOCK_HASHES['CompTerra.ni.dll']}
   test \"$(sha256sum {HOME_DLL} | cut -d' ' -f1)\" = {STOCK_HASHES['CompHome.dll']}
   test \"$(sha256sum {TERRA_DLL} | cut -d' ' -f1)\" = {STOCK_HASHES['CompTerra.dll']}
   printf 'HOME_STATE=absent\\n'
   exit 0
 fi
-if test ! -d {PERSISTENT}/assemblies; then
-  test \"$(sha256sum {PERSISTENT}/home-rollback.sh | cut -d' ' -f1)\" = {LEGACY_ROLLBACK_SHA256}
-  test \"$(sha256sum {PERSISTENT}/CompHome.dll | cut -d' ' -f1)\" = {LEGACY_PATCHED_HASHES['CompHome.dll']}
-  test \"$(sha256sum {PERSISTENT}/CompTerra.dll | cut -d' ' -f1)\" = {LEGACY_PATCHED_HASHES['CompTerra.dll']}
-  test \"$(sha256sum {PERSISTENT}/banner.png | cut -d' ' -f1)\" = {PATCHER_HASHES['banner.png']}
-  theme=$(cat {PERSISTENT}/theme)
+if test ! -d {LEGACY_PERSISTENT}/assemblies; then
+  test \"$(sha256sum {LEGACY_PERSISTENT}/home-rollback.sh | cut -d' ' -f1)\" = {LEGACY_ROLLBACK_SHA256}
+  test \"$(sha256sum {LEGACY_PERSISTENT}/CompHome.dll | cut -d' ' -f1)\" = {LEGACY_PATCHED_HASHES['CompHome.dll']}
+  test \"$(sha256sum {LEGACY_PERSISTENT}/CompTerra.dll | cut -d' ' -f1)\" = {LEGACY_PATCHED_HASHES['CompTerra.dll']}
+  test \"$(sha256sum {LEGACY_PERSISTENT}/banner.png | cut -d' ' -f1)\" = {LEGACY_BANNER_SHA256}
+  theme=$(cat {LEGACY_PERSISTENT}/theme)
   case \"$theme\" in
 {legacy_theme_cases}
     *) exit 78 ;;
@@ -694,17 +434,19 @@ if test ! -d {PERSISTENT}/assemblies; then
   done
   if test -n \"$mounted\"; then
     test \"$(sha256sum \"$mounted\" | cut -d' ' -f1)\" = {LEGACY_PATCHED_HASHES['CompHome.dll']}
+    same_inode {LEGACY_PERSISTENT}/CompHome.dll "$mounted"
     awk -v p=\"$mounted\" '$2==p && $4 ~ /(^|,)ro(,|$)/{{f=1}}END{{exit !f}}' /proc/mounts
   else
     test \"$(sha256sum {HOME_DLL} | cut -d' ' -f1)\" = {STOCK_HASHES['CompHome.dll']}
   fi
   if awk -v p={shlex.quote(TERRA_DLL)} '$2==p{{f=1}}END{{exit !f}}' /proc/mounts; then
     test \"$(sha256sum {TERRA_DLL} | cut -d' ' -f1)\" = {LEGACY_PATCHED_HASHES['CompTerra.dll']}
+    same_inode {LEGACY_PERSISTENT}/CompTerra.dll {TERRA_DLL}
     awk -v p={shlex.quote(TERRA_DLL)} '$2==p && $4 ~ /(^|,)ro(,|$)/{{f=1}}END{{exit !f}}' /proc/mounts
   else
     test \"$(sha256sum {TERRA_DLL} | cut -d' ' -f1)\" = {STOCK_HASHES['CompTerra.dll']}
   fi
-  backup={PERSISTENT}/CompTerra.ni.dll.stock
+  backup={LEGACY_PERSISTENT}/CompTerra.ni.dll.stock
   if test -e \"$backup\"; then
     test ! -e {TERRA_NATIVE}
     test \"$(sha256sum \"$backup\" | cut -d' ' -f1)\" = {STOCK_HASHES['CompTerra.ni.dll']}
@@ -714,26 +456,26 @@ if test ! -d {PERSISTENT}/assemblies; then
   printf 'HOME_STATE=legacy\\n'
   exit 0
 fi
-test \"$(sha256sum {PERSISTENT}/home-rollback.sh | cut -d' ' -f1)\" = {expected_rollback}
-test \"$(sha256sum {PERSISTENT}/banner.png | cut -d' ' -f1)\" = {PATCHER_HASHES['banner.png']}
-theme=$(cat {PERSISTENT}/theme)
+test \"$(sha256sum {LEGACY_PERSISTENT}/home-rollback.sh | cut -d' ' -f1)\" = {expected_rollback}
+test \"$(sha256sum {LEGACY_PERSISTENT}/banner.png | cut -d' ' -f1)\" = {LEGACY_BANNER_SHA256}
+theme=$(cat {LEGACY_PERSISTENT}/theme)
 case "$theme" in
 {theme_cases}
   *) exit 78 ;;
 esac
 {icon_inspection}
-for row in \"{HOME_DLL}:$home_hash:{STOCK_HASHES['CompHome.dll']}:{PERSISTENT}/assemblies/$theme/CompHome.dll\" \"{TERRA_DLL}:$terra_hash:{STOCK_HASHES['CompTerra.dll']}:{PERSISTENT}/assemblies/$theme/CompTerra.dll\"; do
+for row in \"{HOME_DLL}:$home_hash:{STOCK_HASHES['CompHome.dll']}:{LEGACY_PERSISTENT}/assemblies/$theme/CompHome.dll\" \"{TERRA_DLL}:$terra_hash:{STOCK_HASHES['CompTerra.dll']}:{LEGACY_PERSISTENT}/assemblies/$theme/CompTerra.dll\"; do
   target=${{row%%:*}}; rest=${{row#*:}}; patched=${{rest%%:*}}; stock=${{rest#*:}}
   stock=${{stock%%:*}}; source=${{row##*:}}
   if awk -v p="$target" '$2==p{{f=1}}END{{exit !f}}' /proc/mounts; then
     test \"$(sha256sum "$target" | cut -d' ' -f1)\" = "$patched"
     awk -v p="$target" '$2==p && $4 ~ /(^|,)ro(,|$)/{{f=1}}END{{exit !f}}' /proc/mounts
-    test "$(stat -c '%d:%i' "$source")" = "$(stat -c '%d:%i' "$target")"
+    same_inode "$source" "$target"
   else
     test \"$(sha256sum "$target" | cut -d' ' -f1)\" = "$stock"
   fi
 done
-backup={PERSISTENT}/CompTerra.ni.dll.stock
+backup={LEGACY_PERSISTENT}/CompTerra.ni.dll.stock
 if test -e "$backup"; then
   test ! -e {TERRA_NATIVE}
   test \"$(sha256sum "$backup" | cut -d' ' -f1)\" = {STOCK_HASHES['CompTerra.ni.dll']}
@@ -752,79 +494,824 @@ printf 'HOME_STATE=managed\\n'
     raise HomeError("Home state inspection returned an unexpected result")
 
 
+
+
+
+
+def _rollback_legacy_home(transport: TlsRootTransport, token: str) -> None:
+    state = _inspect_legacy_home(transport)
+    if state == "absent":
+        output = transport.run(
+            _surface_header()
+            + f"mutation_join {shlex.quote(token)}\nmutation_release\n"
+            + "printf 'Legacy Home rollback already absent\\n'\n"
+        )
+        if output.strip() != "Legacy Home rollback already absent":
+            raise HomeError("legacy Home no-op lock release returned an unexpected result")
+        return
+    expected = (
+        LEGACY_ROLLBACK_SHA256
+        if state == "legacy"
+        else _sha(legacy_themed_home_rollback_script().encode("utf-8"))
+    )
+    if state == "legacy":
+        safe_path = f"{LEGACY_PERSISTENT}/frame-debloat-safe-rollback.sh"
+        safe_script = legacy_home_rollback_script().encode("utf-8")
+        write_remote_file(transport, safe_path, safe_script)
+        rollback_action = f"run_checked {safe_path} {_sha(safe_script)}"
+    else:
+        rollback_action = f"run_checked {LEGACY_PERSISTENT}/home-rollback.sh {expected}"
+    # Every original overlay and stock byte must be restored before backups go.
+    postconditions = _legacy_clean_guards(include_directory=False).replace(
+        f"test ! -e {LEGACY_RUNTIME}; test ! -L {LEGACY_RUNTIME}\n", ""
+    )
+    command = _surface_header() + _runtime_functions() + _mutation_context(token, owns=True) + f"""set -eu
+test \"$(sha256sum {LEGACY_PERSISTENT}/home-rollback.sh | cut -d' ' -f1)\" = {expected}
+stop_started=1
+quiesce
+{rollback_action}
+test \"$(sha256sum {TERRA_NATIVE} | cut -d' ' -f1)\" = {STOCK_HASHES['CompTerra.ni.dll']}
+test \"$(sha256sum {HOME_DLL} | cut -d' ' -f1)\" = {STOCK_HASHES['CompHome.dll']}
+test \"$(sha256sum {TERRA_DLL} | cut -d' ' -f1)\" = {STOCK_HASHES['CompTerra.dll']}
+{postconditions}
+rm -rf -- {LEGACY_PERSISTENT} {LEGACY_RUNTIME}
+printf 'Home overlay rolled back\\n'
+"""
+    output = transport.run(command)
+    if "Home overlay rolled back" not in output:
+        raise HomeError("Home rollback returned an unexpected result")
+
+
+# The source candidate stays root-owned. Only the unmounted package placeholder
+# mirrors Samsung's 201:0 ownership; a bind exposes the candidate's root metadata.
+PERSISTENT = "/opt/frame-managed-home-surface-2026"
+MUTATION_LOCK = "/opt/frame-home-surface-mutation.lock"
+SURFACE_DLL = "/opt/usr/apps/com.samsung.tv.coba.edenview/shared/res/ViewPluginPageFrameSurface.dll"
+CSFS_DATA = "/opt/usr/home/owner/apps_rw/com.samsung.tv.csfs/data"
+SURFACE_THEME = f"{CSFS_DATA}/frame-home-theme"
+SURFACE_HASHES = {
+    "ViewPluginPageFrameSurface.dll": "81bf5f7af93f9082c89c41b8a1422a52e3bb94cdd1dc2219965bf6441633b120",
+    "gallery-artwork.jpg": "a2c6fb940277cb67dae509693a0c2295b3179f8fe39e6dcc2a5ab778c2491e21",
+    "live-tv.png": "54f394f0bff2f6a6e536386e6299df444b1b9da05ce5ab4b80bfab10ffe48b68",
+}
+SURFACE_FILES = ("gallery-artwork.jpg", "live-tv.png", "frame-home-theme")
+EMPTY_SHA256 = _sha(b"")
+CSFS_LABEL = "User::Pkg::com.samsung.tv.csfs"
+
+
+def surface_assets() -> dict[str, bytes]:
+    directory = resources.files("frame_debloat").joinpath("home_surface")
+    result = {}
+    for name, expected in SURFACE_HASHES.items():
+        try:
+            data = directory.joinpath(name).read_bytes()
+        except OSError as exc:
+            raise HomeError(f"Home surface asset is unavailable: {name}") from exc
+        if _sha(data) != expected:
+            raise HomeError(f"Home surface asset failed its hash check: {name}")
+        result[name] = data
+    return result
+
+
+def preflight_host(dotnet: str = "dotnet") -> str:
+    # Keep the compatibility argument; no host runtime is invoked.
+    surface_assets()
+    return ""
+
+
+def _valid_hex(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(ch in "0123456789abcdef" for ch in value)
+
+
+def _validate_metadata(value: object, original: bool = False) -> dict:
+    import re
+    expected = {"identity", "uid", "gid", "mode", "label"} | ({"sha256"} if original else set())
+    if not isinstance(value, dict) or set(value) != expected:
+        raise HomeError("Home surface manifest has invalid metadata")
+    if (not isinstance(value["identity"], str) or not re.fullmatch(r"[0-9]+:[0-9]+", value["identity"])
+            or any(type(value[key]) is not int or not 0 <= value[key] < 2**32 for key in ("uid", "gid"))
+            or not isinstance(value["mode"], str) or not re.fullmatch(r"[0-7]{1,4}", value["mode"])
+            or not isinstance(value["label"], str) or not re.fullmatch(r"[A-Za-z0-9_.:-]+", value["label"])
+            or (original and not _valid_hex(value["sha256"]))):
+        raise HomeError("Home surface manifest has invalid metadata values")
+    return value
+
+
+def _validate_profile(value: object) -> dict:
+    if (not isinstance(value, dict) or set(value) != {"schema", "kind", "bundle", "originals", "data_parent"}
+            or type(value["schema"]) is not int or value["schema"] != 3
+            or value["kind"] != "frame-surface" or value["bundle"] != SURFACE_HASHES
+            or not isinstance(value["originals"], dict) or set(value["originals"]) != set(SURFACE_FILES)):
+        raise HomeError("Home surface manifest does not match this release")
+    _validate_metadata(value["data_parent"])
+    for original in value["originals"].values():
+        if original is not None:
+            _validate_metadata(original, original=True)
+    return value
+
+
+def _profile(originals: dict, data_parent: dict) -> dict:
+    return _validate_profile({"schema": 3, "kind": "frame-surface", "bundle": SURFACE_HASHES,
+                              "originals": originals, "data_parent": data_parent})
+
+
+def _manifest_bytes(profile: dict) -> bytes:
+    return (json.dumps(_validate_profile(profile), sort_keys=True) + "\n").encode()
+
+
+def _parse_manifest(data: bytes) -> dict:
+    try:
+        return _validate_profile(json.loads(data))
+    except (ValueError, UnicodeError) as exc:
+        raise HomeError("Home surface manifest is unreadable") from exc
+
+
+def _surface_header() -> str:
+    return f'''#!/bin/sh
+set -eu
+p={PERSISTENT}
+plugin={SURFACE_DLL}
+data={CSFS_DATA}
+mutation_lock={MUTATION_LOCK}
+mutation_token=
+mutation_owned=0
+regular() {{ test -f "$1" && test ! -L "$1"; }}
+absent() {{ test ! -e "$1" && test ! -L "$1"; }}
+digest() {{
+  digest_output=$(sha256sum "$1") || return 1
+  digest_value=${{digest_output%% *}}
+  test "${{#digest_value}}" = 64 || return 1
+  case "$digest_value" in *[!0-9a-f]*) return 1 ;; esac
+  printf '%s\\n' "$digest_value"
+}}
+identity() {{
+  identity_value=$(stat -c '%d:%i' "$1") || return 1
+  case "$identity_value" in ''|*[!0-9:]*) return 1 ;; esac
+  case "$identity_value" in *:*) ;; *) return 1 ;; esac
+  identity_device=${{identity_value%%:*}}; identity_inode=${{identity_value#*:}}
+  case "$identity_device:$identity_inode" in :*|*:|*:*:*) return 1 ;; esac
+  printf '%s\\n' "$identity_value"
+}}
+same_inode() {{
+  first_identity=$(identity "$1") || return 1
+  second_identity=$(identity "$2") || return 1
+  test -n "$first_identity" && test -n "$second_identity" && test "$first_identity" = "$second_identity"
+}}
+mount_count() {{ awk -v p="$1" '$2==p{{n++}}END{{print n+0}}' /proc/mounts; }}
+no_mount() {{ count=$(mount_count "$1") || return 1; test "$count" = 0; }}
+one_mount() {{ count=$(mount_count "$1") || return 1; test "$count" = 1; }}
+readonly_mount() {{
+  one_mount "$1" || return 1
+  awk -v p="$1" '$2==p && $4 ~ /(^|,)ro(,|$)/ && $4 ~ /(^|,)nosuid(,|$)/ && $4 ~ /(^|,)nodev(,|$)/{{n++}}END{{exit n!=1}}' /proc/mounts
+}}
+label() {{
+  label_output=$(ls -Zd "$1") || return 1
+  label_value=$(printf '%s\\n' "$label_output" | awk 'NR==1 {{print $1}}') || return 1
+  case "$label_value" in ''|*[!A-Za-z0-9_.:-]*) return 1 ;; esac
+  printf '%s\\n' "$label_value"
+}}
+metadata_matches() {{
+  metadata_value=$(stat -c '%u:%g:%a' "$1") || return 1
+  test "$metadata_value" = "$2:$3:$4" || return 1
+  actual_label=$(label "$1") || return 1
+  test "$actual_label" = "$5"
+}}
+run_checked() {{
+  regular "$1" && test -r "$1" || return 1
+  script_digest=$(digest "$1") || return 1
+  test "$script_digest" = "$2" || return 1
+  checked_script=$1
+  shift 2
+  # Tizen's user-executable policy rejects unsigned script path execution even
+  # through /bin/sh.  Feed the already hash-verified bytes to the signed shell
+  # over stdin while preserving the recovery token as $1.
+  /bin/sh -s -- "$@" < "$checked_script"
+}}
+mutation_join() {{
+  case "$1" in ''|*[!0-9a-f]*) return 1 ;; esac
+  test "${{#1}}" = 32 || return 1
+  test -d "$mutation_lock" && test ! -L "$mutation_lock" || return 1
+  regular "$mutation_lock/token" || return 1
+  lock_metadata=$(stat -c '%u:%g:%a' "$mutation_lock") || return 1
+  token_metadata=$(stat -c '%u:%g:%a' "$mutation_lock/token") || return 1
+  test "$lock_metadata" = 0:0:700 && test "$token_metadata" = 0:0:600 || return 1
+  locked_token=$(cat "$mutation_lock/token") || return 1
+  test "$locked_token" = "$1" || return 1
+  mutation_token=$1
+}}
+mutation_acquire() {{
+  case "$1" in ''|*[!0-9a-f]*) return 1 ;; esac
+  test "${{#1}}" = 32 || return 1
+  test ! -L "$mutation_lock" || return 1
+  mkdir -m 700 "$mutation_lock" || return 1
+  (umask 077; printf '%s\\n' "$1" > "$mutation_lock/token") || return 1
+  chown 0:0 "$mutation_lock" "$mutation_lock/token" || return 1
+  chmod 700 "$mutation_lock" || return 1
+  chmod 600 "$mutation_lock/token" || return 1
+  mutation_join "$1" || return 1
+  mutation_owned=1
+}}
+mutation_release() {{
+  mutation_join "$mutation_token" || return 1
+  rm -- "$mutation_lock/token" || return 1
+  rmdir "$mutation_lock" || return 1
+  mutation_owned=0
+}}
+temporary=
+cleanup_temporary() {{ if test -n "$temporary"; then rm -f -- "$temporary"; fi; }}
+trap cleanup_temporary EXIT
+publish() {{
+  source=$1; target=$2; uid=$3; gid=$4; mode=$5; wanted_label=$6
+  published_identity=
+  check_parent
+  test ! -L "$target"
+  if test -e "$target"; then
+    regular "$target"
+    source_hash=$(digest "$source"); target_hash=$(digest "$target")
+    if test "$source_hash" = "$target_hash" && metadata_matches "$target" "$uid" "$gid" "$mode" "$wanted_label"; then
+      published_identity=$(identity "$target")
+      return 0
+    fi
+  fi
+  temporary=$(mktemp "$target.frame-surface-XXXXXX")
+  cp "$source" "$temporary"
+  chown "$uid:$gid" "$temporary"
+  chmod "$mode" "$temporary"
+  chsmack -a "$wanted_label" "$temporary"
+  metadata_matches "$temporary" "$uid" "$gid" "$mode" "$wanted_label"
+  check_parent
+  test ! -L "$target"
+  if test -e "$target"; then regular "$target"; fi
+  mv -T "$temporary" "$target"
+  temporary=
+  published_identity=$(identity "$target")
+  regular "$target"
+  metadata_matches "$target" "$uid" "$gid" "$mode" "$wanted_label"
+}}
+'''
+
+
+def _runtime_functions() -> str:
+    return '''app_pids() {
+  ps_output=$(ps -eo pid,args) || return 1
+  printf '%s\n' "$ps_output" | awk -v app="$1" '{for(i=2;i<=NF;i++) if($i==app){print $1;break}}'
+}
+csfs_app=/opt/usr/apps/com.samsung.tv.csfs/bin/csfs.dll
+home_app=/opt/usr/apps/com.samsung.tv.home.media/bin/HomeMedia.dll
+stop_started=0
+quiesce() {
+  csfs_pids=$(app_pids "$csfs_app")
+  home_pids=$(app_pids "$home_app")
+  set -- $csfs_pids; test "$#" -le 1
+  set -- $home_pids; test "$#" -le 1
+  stop_started=1
+  app_launcher -k com.samsung.tv.home.media -u 5001 >/dev/null 2>&1 || true
+  app_launcher -k com.samsung.tv.csfs -u 5001 >/dev/null 2>&1 || true
+  for pid in $csfs_pids $home_pids; do
+    current=$(app_pids "$csfs_app"); other=$(app_pids "$home_app")
+    case " $current $other " in *" $pid "*) kill -TERM "$pid" 2>/dev/null || true ;; esac
+  done
+  attempt=0
+  while test "$attempt" -lt 30; do
+    remaining=$(app_pids "$csfs_app"); other=$(app_pids "$home_app")
+    test -n "$remaining$other" || break
+    attempt=$((attempt + 1)); sleep 0.2
+  done
+  for pid in $csfs_pids $home_pids; do
+    current=$(app_pids "$csfs_app"); other=$(app_pids "$home_app")
+    case " $current $other " in *" $pid "*) kill -KILL "$pid" 2>/dev/null || true ;; esac
+  done
+  attempt=0
+  while test "$attempt" -lt 10; do
+    remaining=$(app_pids "$csfs_app"); other=$(app_pids "$home_app")
+    test -n "$remaining$other" || break
+    attempt=$((attempt + 1)); sleep 0.2
+  done
+  remaining=$(app_pids "$csfs_app"); other=$(app_pids "$home_app")
+  test -z "$remaining"; test -z "$other"
+}
+restart() {
+  new_csfs=$(app_pids "$csfs_app") || return 1
+  set -- $new_csfs
+  case "$#" in
+    0) app_launcher -s com.samsung.tv.csfs -u 5001 entry_point cold_booting ICULoadDisable ICULoadDisable __K_BG_LAUNCH enable __K_EX_FORCE_BOOST enable || return 1
+       sleep 4 || return 1 ;;
+    1) ;;
+    *) return 1 ;;
+  esac
+  new_home=$(app_pids "$home_app") || return 1
+  set -- $new_home
+  case "$#" in
+    0) app_launcher -s com.samsung.tv.home.media -u 5001 || return 1
+       sleep 7 || return 1 ;;
+    1) ;;
+    *) return 1 ;;
+  esac
+  new_csfs=$(app_pids "$csfs_app") || return 1
+  set -- $new_csfs; test "$#" = 1 || return 1
+  new_home=$(app_pids "$home_app") || return 1
+  set -- $new_home; test "$#" = 1 || return 1
+  stop_started=0
+}
+'''
+
+
+def _mutation_context(token: str | None = None, owns: bool = False) -> str:
+    if token is None:
+        entry = '''if test "$#" -gt 0; then
+  mutation_join "$1"
+  shift
+else
+  fresh_token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \\n')
+  mutation_acquire "$fresh_token"
+fi
+'''
+    else:
+        entry = f'mutation_join {shlex.quote(token)}\nmutation_owned={int(owns)}\n'
+    return entry + '''mutation_recover() { return 0; }
+mutation_exit() {
+  mutation_rc=$?
+  trap - EXIT
+  set +e
+  cleanup_temporary
+  if test "$mutation_rc" -ne 0; then
+    mutation_recover
+    recovery_rc=$?
+    if test "$recovery_rc" -ne 0; then mutation_rc=97; fi
+    if test "${stop_started:-0}" = 1; then
+      restart
+      resume_rc=$?
+      if test "$resume_rc" -ne 0; then
+        printf 'Home/CSFS resume is unproven; managed backups retained\\n' >&2
+        mutation_rc=97
+      fi
+    fi
+  fi
+  if test "$mutation_owned" = 1; then
+    mutation_release
+    release_rc=$?
+    if test "$release_rc" -ne 0; then mutation_rc=97; fi
+  fi
+  exit "$mutation_rc"
+}
+trap mutation_exit EXIT
+'''
+
+
+def _acquire_mutation(transport: TlsRootTransport) -> str:
+    token = secrets.token_hex(16)
+    output = transport.run(_surface_header() + f'mutation_acquire {token}\nprintf "HOME_MUTATION={token}\\n"\n')
+    if output.strip() != f"HOME_MUTATION={token}":
+        raise HomeError("Home mutation lock acquisition returned an unexpected result; marker retained")
+    return token
+
+
+def _parent_guard(profile: dict) -> str:
+    metadata = profile["data_parent"]
+    return f'''check_parent() {{
+  test -d "$data" && test ! -L "$data" || return 1
+  parent_identity=$(identity "$data") || return 1
+  test "$parent_identity" = {shlex.quote(metadata['identity'])} || return 1
+  metadata_matches "$data" {metadata['uid']} {metadata['gid']} {metadata['mode']} {shlex.quote(metadata['label'])}
+}}
+check_parent
+'''
+
+
+def _legacy_mount_guards() -> str:
+    targets = [HOME_DLL, LEGACY_HOME_DLL, TERRA_DLL, TERRA_NATIVE, *(target for _, target, _ in _theme_overlays())]
+    return "".join(f'''count=$(mount_count {shlex.quote(target)})
+case "$count" in
+  0) ;;
+  1) awk -v p={shlex.quote(target)} '$2==p && $4 ~ /(^|,)ro(,|$)/{{n++}}END{{exit n!=1}}' /proc/mounts ;;
+  *) exit 78 ;;
+esac
+''' for target in targets)
+
+
+def _legacy_clean_guards(include_directory: bool = True) -> str:
+    targets = [HOME_DLL, LEGACY_HOME_DLL, TERRA_DLL, TERRA_NATIVE, *(target for _, target, _ in _theme_overlays())]
+    lines = [f"test ! -e {LEGACY_RUNTIME}; test ! -L {LEGACY_RUNTIME}"]
+    if include_directory:
+        lines.append(f"test ! -e {LEGACY_PERSISTENT}; test ! -L {LEGACY_PERSISTENT}")
+    for target in targets:
+        lines.append(f'no_mount {shlex.quote(target)}')
+    for name, target in (("CompHome.dll", HOME_DLL), ("CompTerra.dll", TERRA_DLL), ("CompTerra.ni.dll", TERRA_NATIVE)):
+        lines.append(f'regular {shlex.quote(target)}; test "$(digest {shlex.quote(target)})" = {STOCK_HASHES[name]}')
+    for _, target, digest in _theme_overlays():
+        lines.append(f'regular {shlex.quote(target)}; test "$(digest {shlex.quote(target)})" = {digest}')
+    return "\n".join(lines) + "\n"
+
+
+def _surface_bundle_checks() -> str:
+    lines = [f'regular "$p/{name}"; test "$(digest "$p/{name}")" = {digest}' for name, digest in SURFACE_HASHES.items()]
+    lines.append('metadata_matches "$p" 0 0 755 User::Home')
+    lines.append('metadata_matches "$p/ViewPluginPageFrameSurface.dll" 0 0 644 User::Home')
+    return "\n".join(lines) + "\n"
+
+
+def _metadata_check(path: str, original: dict, identity: bool = False) -> str:
+    result = (f'regular "{path}"; test "$(digest "{path}")" = {original["sha256"]}\n'
+              f'metadata_matches "{path}" {original["uid"]} {original["gid"]} {original["mode"]} {shlex.quote(original["label"])}\n')
+    if identity:
+        result += f'test "$(identity "{path}")" = {shlex.quote(original["identity"])}\n'
+    return result
+
+
+def _surface_original_checks(profile: dict) -> str:
+    return "".join(f'absent "$p/originals/{name}"\n' if original is None else
+                   _metadata_check(f"$p/originals/{name}", original)
+                   for name, original in sorted(profile["originals"].items()))
+
+
+def _surface_file_guards(profile: dict) -> str:
+    lines = []
+    for name, original in sorted(profile["originals"].items()):
+        allowed = ([SURFACE_HASHES[name]] if name in SURFACE_HASHES else [_sha(f"{theme}\n".encode()) for theme in THEMES])
+        if original is not None:
+            allowed.append(original["sha256"])
+        lines.append(f'''target="$data/{name}"
+test ! -L "$target"
+if test -e "$target"; then
+  regular "$target"
+  case "$(digest "$target")" in {'|'.join(allowed)}) ;; *) exit 78 ;; esac
+fi
+''')
+    return "".join(lines)
+
+
+def _surface_plugin_guard(require_readonly: bool = True) -> str:
+    return f'''test ! -L "$plugin"
+plugin_mounts=$(mount_count "$plugin")
+case "$plugin_mounts" in
+  1)
+    regular "$plugin"
+    test "$(digest "$plugin")" = {SURFACE_HASHES['ViewPluginPageFrameSurface.dll']}
+    {'readonly_mount "$plugin"' if require_readonly else 'one_mount "$plugin"'}
+    same_inode "$p/ViewPluginPageFrameSurface.dll" "$plugin"
+    ;;
+  0)
+    if test -e "$plugin"; then
+      regular "$plugin"
+      test "$(digest "$plugin")" = {EMPTY_SHA256}
+      metadata_matches "$plugin" 201 0 644 User::Home
+    fi
+    ;;
+  *) exit 78 ;;
+esac
+'''
+
+
+def _active_checks() -> str:
+    lines = ['readonly_mount "$plugin"', 'same_inode "$p/ViewPluginPageFrameSurface.dll" "$plugin"',
+             f'test "$(digest "$plugin")" = {SURFACE_HASHES["ViewPluginPageFrameSurface.dll"]}']
+    for name in SURFACE_FILES:
+        lines.append(f'regular "$data/{name}"; metadata_matches "$data/{name}" 5001 1051 660 {CSFS_LABEL}')
+        if name != "frame-home-theme":
+            lines.append(f'test "$(digest "$data/{name}")" = {SURFACE_HASHES[name]}')
+    lines.append(f'case "$(cat "$data/frame-home-theme")" in {"|".join(THEMES)}) ;; *) exit 78 ;; esac')
+    return "\n".join(lines) + "\n"
+
+
+def _rollback_postconditions(profile: dict) -> str:
+    result = _surface_header() + _parent_guard(profile) + 'no_mount "$plugin"; absent "$plugin"\n'
+    for name, original in sorted(profile["originals"].items()):
+        result += (f'absent "$data/{name}"\n' if original is None else _metadata_check(f"$data/{name}", original))
+    return result + "printf 'Home restoration postconditions verified\\n'\n"
+
+
+def home_apply_script(profile: dict) -> str:
+    _validate_profile(profile)
+    return (_surface_header() + _runtime_functions() + _mutation_context() + _parent_guard(profile)
+            + _legacy_clean_guards() + _surface_bundle_checks() + _surface_original_checks(profile)
+            + 'quiesce\n' + _parent_guard(profile) + _surface_plugin_guard() + _surface_file_guards(profile) + f'''
+theme=$(cat "$p/theme")
+case "$theme" in {'|'.join(THEMES)}) ;; *) exit 78 ;; esac
+if test -f "$data/frame-home-theme"; then
+  live_theme=$(cat "$data/frame-home-theme")
+  case "$live_theme" in {'|'.join(THEMES)}) theme=$live_theme ;; esac
+fi
+printf '%s\\n' "$theme" > "$p/theme.next"
+mv -T "$p/theme.next" "$p/theme"
+publish "$p/gallery-artwork.jpg" "$data/gallery-artwork.jpg" 5001 1051 660 {CSFS_LABEL}
+publish "$p/live-tv.png" "$data/live-tv.png" 5001 1051 660 {CSFS_LABEL}
+publish "$p/theme" "$data/frame-home-theme" 5001 1051 660 {CSFS_LABEL}
+if no_mount "$plugin"; then
+  if absent "$plugin"; then
+    temporary=$(mktemp "$plugin.frame-surface-XXXXXX")
+    chown 201:0 "$temporary"; chmod 644 "$temporary"; chsmack -a User::Home "$temporary"
+    absent "$plugin"
+    mv -T "$temporary" "$plugin"; temporary=
+  fi
+  mount --bind "$p/ViewPluginPageFrameSurface.dll" "$plugin"
+  mount -o remount,bind,ro,nosuid,nodev "$plugin"
+fi
+''' + _parent_guard(profile) + _active_checks() + 'restart\n'
+            + _parent_guard(profile) + _active_checks() + "printf 'home surface active\\n'\n")
+
+
+def home_rollback_script(profile: dict) -> str:
+    _validate_profile(profile)
+    restore = []
+    for name, original in sorted(profile["originals"].items()):
+        if original is None:
+            restore.append(f'check_parent; test ! -L "$data/{name}"; if test -e "$data/{name}"; then regular "$data/{name}"; rm -- "$data/{name}"; fi')
+        else:
+            restore.append(f'publish "$p/originals/{name}" "$data/{name}" {original["uid"]} {original["gid"]} {original["mode"]} {shlex.quote(original["label"])}')
+    return (_surface_header() + _runtime_functions() + _mutation_context() + _parent_guard(profile)
+            + _surface_bundle_checks() + _surface_original_checks(profile) + 'quiesce\n'
+            + _parent_guard(profile) + _surface_plugin_guard(require_readonly=False) + _surface_file_guards(profile) + f'''
+if one_mount "$plugin"; then umount "$plugin"; fi
+no_mount "$plugin"
+if test -e "$plugin"; then
+  regular "$plugin"
+  test "$(digest "$plugin")" = {EMPTY_SHA256}
+  metadata_matches "$plugin" 201 0 644 User::Home
+  rm -- "$plugin"
+fi
+''' + "\n".join(restore) + '\n'
+            + 'restart\n' + "printf 'home surface rolled back\\n'\n")
+
+
+def _prepared_surface_manifest(state_directory: Path) -> Path:
+    return state_directory / "home" / "surface-manifest.json"
+
+
+def _surface_preflight() -> str:
+    lines = [_surface_header(), 'absent "$mutation_lock"\n', _legacy_clean_guards(), f'''absent "$p"
+test -d "$data"; test ! -L "$data"
+test -d {SURFACE_DLL.rsplit('/', 1)[0]}
+absent "$plugin"; no_mount "$plugin"
+for command in sha256sum stat mount umount chsmack chown mktemp cp mv ls ps kill od tr; do command -v "$command" >/dev/null; done
+mv_help=$(mv --help 2>&1)
+case "$mv_help" in *-T*) ;; *) exit 78 ;; esac
+ps -eo pid,args >/dev/null
+parent_id=$(identity "$data")
+parent_metadata=$(stat -c '%u|%g|%a' "$data")
+parent_label=$(label "$data")
+printf 'HOME_PARENT=%s|%s|%s\\n' "$parent_id" "$parent_metadata" "$parent_label"
+''']
+    for name in SURFACE_FILES:
+        lines.append(f'''target="$data/{name}"
+test ! -L "$target"
+if test -e "$target"; then
+  regular "$target"
+  file_digest=$(digest "$target"); file_id=$(identity "$target")
+  file_metadata=$(stat -c '%u|%g|%a' "$target"); file_label=$(label "$target")
+  printf 'HOME_ORIGINAL={name}|%s|%s|%s|%s\\n' "$file_digest" "$file_id" "$file_metadata" "$file_label"
+else
+  printf 'HOME_ORIGINAL={name}|absent\\n'
+fi
+''')
+    return "\n".join(lines) + "printf 'Home surface preflight verified\\n'\n"
+
+
+def _parse_metadata_fields(fields: list[str], original: bool = False) -> dict:
+    if len(fields) != (6 if original else 5):
+        raise HomeError("Home preflight returned invalid metadata fields")
+    try:
+        identity, uid, gid, mode, label = fields[-5:]
+        value = {"identity": identity, "uid": int(uid), "gid": int(gid), "mode": mode, "label": label}
+        if original:
+            value["sha256"] = fields[0]
+        return _validate_metadata(value, original)
+    except ValueError as exc:
+        raise HomeError("Home preflight returned invalid numeric metadata") from exc
+
+
+def prepare_home(transport: TlsRootTransport, state_directory: Path, dotnet: str = "dotnet") -> None:
+    preflight_host(dotnet)
+    manifest = _prepared_surface_manifest(state_directory)
+    if manifest.exists():
+        raise HomeError(f"refusing to replace existing Home surface preparation: {manifest}")
+    output = transport.run(_surface_preflight())
+    if "Home surface preflight verified" not in output:
+        raise HomeError("Home surface preflight returned an unexpected result")
+    originals, parent = {}, None
+    for line in output.splitlines():
+        if line.startswith("HOME_PARENT="):
+            if parent is not None:
+                raise HomeError("Home preflight returned duplicate parent metadata")
+            parent = _parse_metadata_fields(line[len("HOME_PARENT="):].split("|"))
+        elif line.startswith("HOME_ORIGINAL="):
+            name, *fields = line[len("HOME_ORIGINAL="):].split("|")
+            if name in originals or name not in SURFACE_FILES:
+                raise HomeError("Home preflight returned duplicate or unknown originals")
+            originals[name] = None if fields == ["absent"] else _parse_metadata_fields(fields, True)
+    data = _manifest_bytes(_profile(originals, parent))
+    manifest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(manifest, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(data)
+
+
+def _script_payloads(profile: dict) -> dict[str, bytes]:
+    return {"home-apply.sh": home_apply_script(profile).encode(),
+            "home-rollback.sh": home_rollback_script(profile).encode(),
+            "home-postrollback.sh": _rollback_postconditions(profile).encode()}
+
+
+def _validate_script_lines(profile: dict) -> str:
+    return "".join(f'regular "$p/{name}"; test -r "$p/{name}"; test "$(stat -c \'%u:%g:%a\' "$p/{name}")" = 0:0:700; test "$(digest "$p/{name}")" = {_sha(data)}\n'
+                   for name, data in _script_payloads(profile).items())
+
+
+def install_prepared_home(transport: TlsRootTransport, state_directory: Path) -> None:
+    profile = _parse_manifest(_prepared_surface_manifest(state_directory).read_bytes())
+    payloads = {**surface_assets(), "manifest.json": _manifest_bytes(profile), "theme": b"gallery\n", **_script_payloads(profile)}
+    token = _acquire_mutation(transport)
+    stage = f"/opt/frame-debloat-home-stage-{secrets.token_hex(6)}"
+    _home_stage_journal(state_directory, stage, False)
+    transport.run(f"set -eu; test ! -e {PERSISTENT}; test ! -L {PERSISTENT}; test ! -e {LEGACY_PERSISTENT}; "
+                  f"mkdir -m 700 {stage}; printf 'pending\\n' > {stage}/.mutation-running")
+    try:
+        for name, data in payloads.items():
+            write_remote_file(transport, f"{stage}/{name}", data)
+        checks = "".join(f'regular {stage}/{name}; test "$(digest {stage}/{name})" = {_sha(data)}\n' for name, data in payloads.items())
+        backups = []
+        for name, original in sorted(profile["originals"].items()):
+            if original is None:
+                backups.append(f'absent "$data/{name}"')
+            else:
+                backups.append(_metadata_check(f"$data/{name}", original, identity=True))
+                backups.append(f'cp "$data/{name}" {stage}/originals/{name}')
+                backups.append(f'chown {original["uid"]}:{original["gid"]} {stage}/originals/{name}')
+                backups.append(f'chmod {original["mode"]} {stage}/originals/{name}')
+                backups.append(f'chsmack -a {shlex.quote(original["label"])} {stage}/originals/{name}')
+                backups.append(_metadata_check(f"{stage}/originals/{name}", original))
+        apply_hash = _sha(payloads["home-apply.sh"])
+        rollback_hash = _sha(payloads["home-rollback.sh"])
+        post_hash = _sha(payloads["home-postrollback.sh"])
+        action = (_surface_header() + _runtime_functions() + _mutation_context(token, owns=True) + f'''installed=0
+mutation_recover() {{
+  retained_rc=0
+  if test "$installed" = 1; then
+    run_checked "$p/home-rollback.sh" {rollback_hash} "$mutation_token"
+    rollback_rc=$?
+    run_checked "$p/home-postrollback.sh" {post_hash}
+    post_rc=$?
+    if test "$rollback_rc" = 0 && test "$post_rc" = 0; then
+      rm -rf -- "$p" || retained_rc=1
+    else
+      printf 'Home surface recovery requires the retained managed backups\\n' >&2
+      retained_rc=1
+    fi
+  fi
+  rm -f -- "$p/.mutation-running" {stage}/.mutation-running || retained_rc=1
+  return "$retained_rc"
+}}
+printf '%s\\n' "$$" > {stage}/.mutation-running
+''' + _parent_guard(profile) + checks + _legacy_clean_guards() + f'''absent "$p"; absent "$plugin"; no_mount "$plugin"
+mkdir -m 700 {stage}/originals
+quiesce
+''' + _parent_guard(profile) + _legacy_clean_guards()
+                  + 'absent "$p"; absent "$plugin"; no_mount "$plugin"\n' + "\n".join(backups) + f'''
+chmod 755 {stage}
+chown 0:0 {stage} {stage}/ViewPluginPageFrameSurface.dll
+chmod 644 {stage}/ViewPluginPageFrameSurface.dll
+chsmack -a User::Home {stage} {stage}/ViewPluginPageFrameSurface.dll
+chmod 700 {stage}/home-apply.sh {stage}/home-rollback.sh {stage}/home-postrollback.sh
+absent "$p"
+mv -T {stage} "$p"
+installed=1
+run_checked "$p/home-apply.sh" {apply_hash} "$mutation_token"
+''' + _parent_guard(profile) + _active_checks() + '''rm -f -- "$p/.mutation-running"
+printf 'Home surface postconditions verified\n'
+''')
+        if "Home surface postconditions verified" not in transport.run(action):
+            raise HomeError("Home surface install returned an unexpected result")
+        _home_stage_journal(state_directory, stage, True)
+    except BaseException:
+        # A lost transport cannot prove its remote writer has stopped. Keep the
+        # journal and staging marker for explicit reconciliation on the next run.
+        raise
+
+
+def install_home(transport: TlsRootTransport, state_directory: Path, dotnet: str = "dotnet") -> None:
+    prepare_home(transport, state_directory, dotnet)
+    install_prepared_home(transport, state_directory)
+
+
+def _read_surface_manifest(transport: TlsRootTransport) -> dict:
+    return _parse_manifest(read_remote_file(transport, f"{PERSISTENT}/manifest.json", 32768))
+
+
+def inspect_home(transport: TlsRootTransport) -> str:
+    output = transport.run(_surface_header() + f'''absent "$mutation_lock"
+test ! -L "$p"; test ! -L {LEGACY_PERSISTENT}
+if test -e "$p"; then
+  test -d "$p"; test ! -e {LEGACY_PERSISTENT}
+  absent "$p/.mutation-running"
+  absent "$mutation_lock"
+  printf 'HOME_FORMAT=surface\\n'
+elif test -e {LEGACY_PERSISTENT}; then
+  absent "$mutation_lock"
+  printf 'HOME_FORMAT=legacy\\n'
+else
+  absent "$plugin"; no_mount "$plugin"
+''' + _legacy_clean_guards() + '''  absent "$mutation_lock"
+  printf 'HOME_FORMAT=absent\n'
+fi
+''')
+    if output.strip() == "HOME_FORMAT=absent":
+        return "absent"
+    if output.strip() == "HOME_FORMAT=legacy":
+        if _inspect_legacy_home(transport) not in ("legacy", "managed"):
+            raise HomeError("legacy Home state changed during inspection")
+        return "legacy"
+    if output.strip() != "HOME_FORMAT=surface":
+        raise HomeError("Home state inspection returned an unexpected result")
+    profile = _read_surface_manifest(transport)
+    command = (_surface_header() + 'absent "$mutation_lock"\n' + _parent_guard(profile) + _legacy_clean_guards() + _surface_bundle_checks()
+               + _surface_original_checks(profile) + _validate_script_lines(profile)
+               + _surface_plugin_guard(require_readonly=False) + _surface_file_guards(profile) + '''
+theme=$(cat "$p/theme")
+case "$theme" in gallery|cinema) ;; *) exit 78 ;; esac
+if no_mount "$plugin"; then
+  absent "$mutation_lock"
+  printf 'HOME_STATE=recoverable\\n'
+  exit 0
+fi
+''' + 'if /bin/sh -c ' + shlex.quote(_surface_header() + _parent_guard(profile) + _active_checks())
+               + " >/dev/null 2>&1; then absent \"$mutation_lock\"; printf 'HOME_STATE=managed\\n'; else absent \"$mutation_lock\"; printf 'HOME_STATE=recoverable\\n'; fi\n")
+    result = transport.run(command).strip()
+    if result == "HOME_STATE=managed":
+        return "managed"
+    if result == "HOME_STATE=recoverable":
+        return "recoverable"
+    raise HomeError("Home surface verification returned an unexpected result")
+
+
 def get_home_theme(transport: TlsRootTransport) -> str:
     state = inspect_home(transport)
     if state == "legacy":
         raise HomeError("legacy Home overlay must be rolled back and reinstalled before theme switching")
-    if state != "managed":
-        raise HomeError("Home themes require an installed managed Home overlay")
-    output = transport.run(
-        f"set -eu; theme=$(cat {PERSISTENT}/theme); "
-        f"case \"$theme\" in {'|'.join(THEMES)}) printf '%s\\n' \"$theme\";; *) exit 78;; esac"
-    ).strip()
-    if output not in THEMES:
+    if state not in ("managed", "recoverable"):
+        raise HomeError("Home themes require an installed managed Home surface")
+    profile = _read_surface_manifest(transport)
+    command = (_surface_header() + 'absent "$mutation_lock"\n' + _parent_guard(profile) + f'''regular "$data/frame-home-theme"
+theme=$(cat "$data/frame-home-theme")
+absent "$mutation_lock"
+case "$theme" in {'|'.join(THEMES)}) printf 'HOME_THEME=%s\\n' "$theme" ;; *) exit 78 ;; esac
+''')
+    result = transport.run(command).strip()
+    if result not in tuple(f"HOME_THEME={theme}" for theme in THEMES):
         raise HomeError("Home theme query returned an unexpected result")
-    return output
+    return result.split("=", 1)[1]
 
 
 def set_home_theme(transport: TlsRootTransport, theme: str) -> None:
     if theme not in THEMES:
         raise HomeError(f"unknown Home theme: {theme}")
-    state = inspect_home(transport)
-    if state == "legacy":
-        raise HomeError("legacy Home overlay must be rolled back and reinstalled before theme switching")
-    if state != "managed":
-        raise HomeError("Home themes require an installed managed Home overlay")
-    checks = _theme_hash_checks(PERSISTENT, theme)
-    assembly_checks = _assembly_hash_checks(PERSISTENT, theme)
-    icon_unmounts = _icon_unmount_lines()
-    assembly_unmounts = _assembly_unmount_lines()
-    expected_home = THEME_PATCHED_HASHES[theme]["CompHome.dll"]
-    expected_terra = THEME_PATCHED_HASHES[theme]["CompTerra.dll"]
-    command = f"""set -eu
-p={PERSISTENT}
-r={RUNTIME}
-{checks}
-{assembly_checks}
-previous=$(cat "$p/theme")
-case "$previous" in {'|'.join(THEMES)}) ;; *) exit 78 ;; esac
-restore() {{
-  rc=$?
-  trap - EXIT
-  if test "$rc" -ne 0; then
-    set +e
-    {icon_unmounts}
-    {assembly_unmounts}
-    rm -rf -- "$r/theme"
-    printf '%s\\n' "$previous" > "$p/theme.restore"
-    chmod 644 "$p/theme.restore"; chsmack -a _ "$p/theme.restore"
-    mv "$p/theme.restore" "$p/theme"
-    /bin/cat "$p/home-apply.sh" | /bin/sh
+    previous = get_home_theme(transport)
+    profile = _read_surface_manifest(transport)
+    apply_hash = _sha(home_apply_script(profile).encode())
+    token = _acquire_mutation(transport)
+    command = (_surface_header() + _runtime_functions() + _mutation_context(token, owns=True) + _parent_guard(profile)
+               + _validate_script_lines(profile) + f'''
+previous={shlex.quote(previous)}
+changed=0
+changed_identity=
+published_identity=
+mutation_recover() {{
+  if test "$changed" = 1; then
+    # The child has its own strict shell and shares this operation's lock token.
+    /bin/sh "$p/theme-restore.sh" "$mutation_token" "${{changed_identity:-$published_identity}}"
     restored=$?
-    set -e
-    test "$restored" -eq 0 || exit 97
+    if test "$restored" -ne 0; then
+      printf 'Theme recovery is unproven; managed backups retained\\n' >&2
+      return 1
+    fi
   fi
-  exit "$rc"
+  return 0
 }}
-trap restore EXIT
-app_launcher -k com.samsung.tv.home.media -u 5001 >/dev/null 2>&1 || true
-app_launcher -k com.samsung.tv.csfs -u 5001 >/dev/null 2>&1 || true
-{icon_unmounts}
-{assembly_unmounts}
-rm -rf -- "$r/theme"
+quiesce
+''' + _parent_guard(profile) + _surface_file_guards(profile) + f'''
+test "$(cat "$data/frame-home-theme")" = "$previous"
 printf '%s\\n' {shlex.quote(theme)} > "$p/theme.next"
-chmod 644 "$p/theme.next"; chsmack -a _ "$p/theme.next"
-mv "$p/theme.next" "$p/theme"
-/bin/cat "$p/home-apply.sh" | /bin/sh
-test "$(cat "$p/theme")" = {shlex.quote(theme)}
-test "$(readlink "$r/theme/current")" = {shlex.quote(theme)}
-test "$(sha256sum {HOME_DLL} | cut -d' ' -f1)" = {expected_home}
-test "$(sha256sum {TERRA_DLL} | cut -d' ' -f1)" = {expected_terra}
-trap - EXIT
+changed=1
+publish "$p/theme.next" "$data/frame-home-theme" 5001 1051 660 {CSFS_LABEL}
+changed_identity=$published_identity
+mv -T "$p/theme.next" "$p/theme"
+run_checked "$p/home-apply.sh" {apply_hash} "$mutation_token"
+''' + _active_checks() + f'''test "$(cat "$data/frame-home-theme")" = {shlex.quote(theme)}
 printf 'HOME_THEME={theme}\\n'
-"""
-    output = transport.run(command)
-    if f"HOME_THEME={theme}" not in output:
+''')
+    # The restore script only owns the exact value installed by this invocation.
+    restore = (_surface_header() + _runtime_functions() + _mutation_context() + _parent_guard(profile) + f'''quiesce
+''' + _parent_guard(profile) + f'''regular "$data/frame-home-theme"
+test "$(cat "$data/frame-home-theme")" = {shlex.quote(theme)}
+test -n "$1"; test "$(identity "$data/frame-home-theme")" = "$1"
+metadata_matches "$data/frame-home-theme" 5001 1051 660 {CSFS_LABEL}
+printf '%s\\n' {shlex.quote(previous)} > "$p/theme.restore"
+publish "$p/theme.restore" "$data/frame-home-theme" 5001 1051 660 {CSFS_LABEL}
+mv -T "$p/theme.restore" "$p/theme"
+run_checked "$p/home-apply.sh" {apply_hash} "$mutation_token"
+''' + _active_checks() + f'test "$(cat "$data/frame-home-theme")" = {shlex.quote(previous)}\n')
+    # Store the bounded recovery program privately; validate it before execution.
+    write_remote_file(transport, f"{PERSISTENT}/theme-restore.sh", restore.encode())
+    command = command.replace('/bin/sh "$p/theme-restore.sh"', f'run_checked "$p/theme-restore.sh" {_sha(restore.encode())}')
+    if f"HOME_THEME={theme}" not in transport.run(command):
         raise HomeError("Home theme switch returned an unexpected result")
 
 
@@ -832,27 +1319,17 @@ def rollback_home(transport: TlsRootTransport) -> None:
     state = inspect_home(transport)
     if state == "absent":
         return
-    expected = (
-        LEGACY_ROLLBACK_SHA256
-        if state == "legacy"
-        else _sha(home_rollback_script().encode("utf-8"))
-    )
     if state == "legacy":
-        encoded_rollback = base64.b64encode(
-            legacy_home_rollback_script().encode("utf-8")
-        ).decode("ascii")
-        rollback_action = f"printf '%s' {shlex.quote(encoded_rollback)} | base64 -d | /bin/sh"
-    else:
-        rollback_action = f"/bin/cat {PERSISTENT}/home-rollback.sh | /bin/sh"
-    command = f"""set -eu
-test \"$(sha256sum {PERSISTENT}/home-rollback.sh | cut -d' ' -f1)\" = {expected}
-{rollback_action}
-test \"$(sha256sum {TERRA_NATIVE} | cut -d' ' -f1)\" = {STOCK_HASHES['CompTerra.ni.dll']}
-test \"$(sha256sum {HOME_DLL} | cut -d' ' -f1)\" = {STOCK_HASHES['CompHome.dll']}
-test \"$(sha256sum {TERRA_DLL} | cut -d' ' -f1)\" = {STOCK_HASHES['CompTerra.dll']}
-rm -rf -- {PERSISTENT} {RUNTIME}
-printf 'Home overlay rolled back\\n'
-"""
-    output = transport.run(command)
-    if "Home overlay rolled back" not in output:
-        raise HomeError("Home rollback returned an unexpected result")
+        token = _acquire_mutation(transport)
+        _rollback_legacy_home(transport, token)
+        return
+    profile = _read_surface_manifest(transport)
+    scripts = _script_payloads(profile)
+    token = _acquire_mutation(transport)
+    command = (_surface_header() + _runtime_functions() + _mutation_context(token, owns=True) + _parent_guard(profile)
+               + 'stop_started=1\n'
+               + f'run_checked "$p/home-rollback.sh" {_sha(scripts["home-rollback.sh"])} "$mutation_token"\n'
+               + f'run_checked "$p/home-postrollback.sh" {_sha(scripts["home-postrollback.sh"])}\n'
+               + 'rm -rf -- "$p"\n' + "printf 'Home surface rolled back\\n'\n")
+    if "Home surface rolled back" not in transport.run(command):
+        raise HomeError("Home surface rollback returned an unexpected result")

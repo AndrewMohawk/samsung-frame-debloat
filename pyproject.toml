@@ -37,6 +37,9 @@ frame_debloat = [
   "home_patcher/Patcher.dll",
   "home_patcher/Patcher.runtimeconfig.json",
   "home_patcher/banner.png",
+  "home_surface/ViewPluginPageFrameSurface.dll",
+  "home_surface/gallery-artwork.jpg",
+  "home_surface/live-tv.png",
   "licenses/ArchiveRoot-UNLICENSE.txt",
   "licenses/Mono.Cecil-LICENSE.txt",
 ]

@@ -2,7 +2,7 @@
 
 An experimental, dry-run-first installer for Samsung TVs with the same Tizen 9 and ARMv7 platform used by the Frame we tested. It verifies the television, uses the SDB filename-injection and signed-archive path to obtain root for the current boot, creates fresh per-TV mutual-TLS credentials, and applies the same advertising, analytics, TV Plus, Remote PC, and Home cleanup used on the research TV.
 
-**This repository is private while the installer is being prepared for a second-device test.** The research TV proved each underlying stage, but this newly combined installer has not yet been run from stock state on a second television.
+**Private pre-release.** On the owned reference TV, this repository's installer migrated the recorded legacy Home overlay to the source-owned plugin and verified the resulting managed state. A real Gallery-to-Cinema switch was also verified on the TV. These same-boot results do not prove reboot or physical power-cycle persistence, a clean install on a second device, or compatibility with any other firmware.
 
 ## Compatibility gate
 
@@ -14,9 +14,9 @@ Model and firmware are observed and recorded, but they are not allowlisted. Ever
 | Architecture | `armv7l` |
 | SDB identity | A valid `device::MODEL::0` banner whose model matches the public TV identity |
 | Root context | `System::Privileged` |
-| Home profile | Exact recognized hashes for `CompHome.dll`, `CompTerra.dll`, and `CompTerra.ni.dll` |
+| Home surface | Expected native plugin and CSFS data paths, no existing plugin at the managed loader path, and checksum-verified owner payload |
 
-The only physically tested reference is `QN55LS03FAFXZA` on `T-PTMFAKUC-0090-1301.0`. Other models and firmware can proceed when the runtime checks pass. The installer still refuses a hostname, public address, cross-endpoint identity mismatch, incompatible platform, unknown Home assembly profile, occupied root port, incomplete credential set, or failed postcondition. Existing install state remains bound to the model and firmware recorded for that transaction so it cannot be replayed against a different TV at the same IP address.
+The only physically tested reference is `QN55LS03FAFXZA` on `T-PTMFAKUC-0090-1301.0`. Runtime gates prevent known mismatches; they do not establish broad model or firmware compatibility. The installer still refuses a hostname, public address, cross-endpoint identity mismatch, incompatible platform, conflicting Home surface state, occupied root port, incomplete credential set, or failed postcondition. Existing install state remains bound to the model and firmware recorded for that transaction so it cannot be replayed against a different TV at the same IP address.
 
 ## What it does
 
@@ -25,16 +25,16 @@ The complete service and package change list is in [`frame_debloat/manifest.json
 - Disables nine selected Samsung advertising, analytics, ACR, TV Plus, Remote PC, and Workspace application IDs without uninstalling them.
 - Installs three exact condition blockers for four advertising and TV Plus services.
 - Masks the Remote PC service and D-Bus trigger for the current boot.
-- Reads the exact stock `CompHome.dll` and `CompTerra.dll` from the owner's TV, verifies their firmware hashes, and patches them locally. Samsung assemblies are never shipped in this repository.
-- Replaces the large Home advertising banner with the included landscape image.
-- Keeps the app launcher and Continue Playing row while hiding the verified TV Plus Recommendation and Top Picks rows.
-- Keeps apps visible on entry and generates distinct, switchable `gallery` and `cinema` native Home layouts with matching icon treatments.
-- Moves the exact verified `CompTerra.ni.dll` to a managed backup because that native image otherwise bypasses the patched row filter.
+- Supplies an owner-built native Home page plugin with source-owned NUI layouts, cards and focus handling.
+- Reuses Samsung's native page models and entity data for installed apps and Continue Watching.
+- Keeps apps visible in both the artwork-led `gallery` layout and the programme-led `cinema` layout.
+- Leaves Samsung's left navigation rail available for Art Mode, SmartThings and the rest of the stock shell.
+- Retains recognition and guarded rollback of earlier private patched-assembly Home installations.
 - Saves the original app, blocker, and mask state for guarded rollback.
 
-Art Mode, SmartThings, the Samsung Store, normal streaming apps, the launcher, and Continue Playing are not selected for removal.
+Art Mode, SmartThings, the Samsung Store and normal streaming apps are not selected for removal. Art Mode and SmartThings were user-confirmed working on the reference TV with the stock navigation rail preserved.
 
-The UI filter changes what Home renders. It does not prove that Home stopped requesting the underlying recommendation payload. Security reporting, emergency logging, and ordinary system logs are not disabled because the research did not establish that they were advertising or tracking components.
+The new page changes what Home renders and still reuses Samsung's native data path. It does not prove that Home stopped requesting the underlying recommendation payload. Security reporting, emergency logging, and ordinary system logs are not disabled because the research did not establish that they were advertising or tracking components.
 
 ## Before running it
 
@@ -42,7 +42,6 @@ You need:
 
 - A Samsung TV on a private network you control that reports Tizen 9.0 and ARMv7 over SDB.
 - Python 3.10 or newer.
-- A .NET 8 or newer desktop runtime for the local Home patcher.
 - Developer Mode enabled on the TV, with the Host PC IP set to this computer's private IPv4 address, followed by a full TV restart.
 - Physical access to the TV settings in case Developer Mode needs to be restored.
 
@@ -77,34 +76,23 @@ The modifying run:
 4. Uploads a checksum-pinned managed helper and a one-use signed root action.
 5. Starts an mTLS root service on TCP 26446 and pins its server certificate.
 6. Captures the cleanup baseline.
-7. Downloads and locally patches a recognized Home assembly profile without changing Home.
+7. Verifies the packaged source-owned plugin and the TV's Home surface prerequisites, recording any original artwork and theme files before changing Home.
 8. Applies and verifies the manifest.
-9. Installs the prepared Home overlay and verifies its hashes, mounts, and native-image state.
+9. Installs the prepared Home page plugin with a read-only bind mount, publishes its artwork and theme file, and verifies the managed payload and mount state.
 
-The client private key remains on the owner's computer. The server key is placed only on that TV. A client without the generated certificate is rejected. After the technical checks pass, visually confirm the banner, launcher, Continue Playing, remote navigation, Art Mode, and SmartThings.
+The client private key remains on the owner's computer. The server key is placed only on that TV. A client without the generated certificate is rejected. After the technical checks pass, visually confirm Gallery and Cinema, native app launching, Continue Watching resume, remote navigation, Art Mode and SmartThings.
 
-## Home themes
+## Source-owned Home page
 
-`gallery` is the default. It puts a large app launcher directly below the landscape hero, followed by Continue Playing. `cinema` puts Continue Playing first and keeps a compact app shelf visible along the bottom edge. Both retain Samsung's native app launching and resume behavior.
+The page is a native NUI plugin with internal assembly name `Frame.PageSurface`. Samsung loads it from `ViewPluginPageFrameSurface.dll` in the existing page plugin directory. Its `Tizen.TV.Service.ViewPlugin.Page.Factory` implementation registers `TabMediaLayer` version 22 over the stock version 21, while keeping Samsung's `NewPageModel`, `MultiViewModel` and `TabMediaView` data path. The visible Gallery and Cinema page trees, cards and remote focus behavior are maintained in this repository's source.
 
-Preview a change without contacting the TV:
+`gallery` gives the landscape artwork most of the screen, with apps and Continue Watching side by side along the bottom. `cinema` uses the selected programme's artwork, title and saved progress above a Continue Watching row, with an app shelf along the bottom. Apps are visible on entry in both layouts. The on-page remote control switches themes; a real Gallery-to-Cinema switch was verified on the reference TV.
 
-```sh
-.venv/bin/frame-debloat theme --tv 192.168.1.50 --set cinema
-```
+`NativeActionBinding` validates the component identity before forwarding the original entity identifiers to Samsung's native selection handler. Live tests opened the HBO Max profile chooser, opened Live TV's tuner screen, and resumed *Slow Horses* from Continue Watching at its saved position. The tuner showed no signal, so that test establishes launch behavior rather than reception. Other apps and resume targets need their own checks.
 
-Apply either theme through the pinned root transport:
+The wheel contains the owner-built plugin DLL, Gallery artwork and Live TV icon. Samsung reference assemblies and debug symbols are excluded. The earlier private DLL-pair and icon-overlay themes are legacy states for guarded recovery; they are not the architecture of this page.
 
-```sh
-.venv/bin/frame-debloat theme --tv 192.168.1.50 --set cinema --apply
-.venv/bin/frame-debloat theme --tv 192.168.1.50 --set gallery --apply
-```
-
-Theme changes use read-only bind mounts for a locally generated Home assembly pair and the verified local icon cache. Samsung assemblies are generated from the owner's exact stock files and are not included in the repository. The switch does not edit application packages, launcher identities, or launch actions. It verifies both DLLs and every selected icon, records the selected theme, restarts only Home, and restores the previous complete theme if applying the new one fails.
-
-An installation made with the earlier private single-layout build is recognized only for guarded rollback. Roll it back with that TV's pinned local state, then install this version before switching layouts.
-
-`gallery` uses distinct full-color service cards with a cool frame. `cinema` uses ivory marks on black cards with bronze frames. Both replace Samsung's small generic Live TV glyph with a larger screen-and-play mark and red live indicator.
+One comparison sampled combined CSFS and HomeMedia RSS at 129,644 kB with the new page and 147,540 kB after restoring the old overlay, with CPU around 0.40% and 0.48%. Process age and cache state differed. These are individual snapshots, not a benchmark or proof of a general performance gain.
 
 ## Status and rollback
 
@@ -125,7 +113,7 @@ original install journal and immutable baseline:
 .venv/bin/frame-debloat recover-root --tv 192.168.1.50 --apply
 ```
 
-Rollback first verifies all tracked objects. It then removes the Home overlays, restores the verified native image, restores each application's recorded enabled or disabled state, removes only blockers and masks created by this transaction, and leaves root available for recovery.
+Rollback first verifies all tracked objects. For the new page, it removes the plugin mount and owned loader file and restores the recorded original artwork and theme files. Earlier private patched-assembly installations use their separate guarded recovery path, including restoration of the verified native image. Rollback also restores each application's recorded enabled or disabled state, removes only blockers and masks created by this transaction, and leaves root available for recovery.
 
 After rollback has completed, a separate dry-run-first command removes the root listener and its TV-side credentials:
 
@@ -138,9 +126,9 @@ Uninstall rechecks the recorded transaction identity, baseline, stock Home hashe
 
 ## Current limitation: reboot persistence
 
-This release establishes root and the Home overlays for the **current boot**. The application disable flags, condition blockers, managed Home payload, and native-image backup are persistent, but the runtime masks, bind mounts, and mTLS root service disappear at reboot. `recover-root` restores authenticated access so the guarded rollback can also recognize and restore that rebooted Home state.
+This private installer establishes root and the Home changes for the **current boot**. The application disable flags, condition blockers and managed plugin payload are persistent, but runtime masks, the plugin bind mount and the mTLS root service disappear at reboot. The plugin mount is required for the page to load; persistent payload files alone do not establish reboot persistence. `recover-root` restores authenticated access so the guarded rollback can also recognize and restore that rebooted Home state.
 
-The research TV has an owner-user boot helper that successfully restored root and Home across earlier physical power cycles. A later SMACK-label correction passed a same-boot replay but has not had another changed-boot-ID test. That device-specific boot helper is therefore not enabled by this first public installer. The full uninstall is implemented and covered by offline transaction tests, but has not been run on the research TV or a second device. The next release gate is a clean second-device install followed by a physical reboot, rollback, interrupted-install recovery, and full uninstall.
+The live repository-installer migration, managed-state verification, and Gallery-to-Cinema switch were all same-boot checks. No reboot or physical power cycle has verified the final source-owned plugin revision. The research TV has an owner-user boot helper that successfully restored earlier root and Home revisions across earlier physical power cycles. A later SMACK-label correction passed a same-boot replay but has not had another changed-boot-ID test. That device-specific boot helper is therefore not enabled by this private installer. The full uninstall is implemented and covered by offline transaction tests, but has not been run on the research TV or a second device. The next release gate is a clean second-device install followed by a physical reboot, rollback, interrupted-install recovery, and full uninstall.
 
 ## Privacy choices still use Samsung's UI
 
