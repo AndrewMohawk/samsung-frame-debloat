@@ -146,11 +146,11 @@ The compact selector is ordered Gallery, Cinema, Launcher. Each label is a disti
 
 `NativeActionBinding` validates the component identity before forwarding the original entity identifiers to Samsung's native selection handler. The current three-theme DLL has no physical-remote action proof. On the earlier exact two-theme DLL, live tests opened the HBO Max profile chooser, opened Live TV's tuner screen, and resumed *Slow Horses* from Continue Watching at its saved position. The tuner showed no signal, so that result establishes launch behavior rather than reception. Those earlier checks do not validate the current selector, Launcher actions, revised Cinema path, other apps, or other resume targets.
 
-The full-size design source is [`design/home-concepts/index.html`](design/home-concepts/index.html). Its three complete 1920×1080 references are:
+The full-size design source is [`design/home-concepts/index.html`](design/home-concepts/index.html). It currently contains a proposed v3 visual redesign for review; these mockups are not part of the deployed DLL or the performance result below. Its three complete 1920×1080 references are:
 
-- [`gallery-concept-v2.png`](design/home-concepts/gallery-concept-v2.png)
-- [`cinema-concept-v2.png`](design/home-concepts/cinema-concept-v2.png)
-- [`launcher-concept.png`](design/home-concepts/launcher-concept.png)
+- [`gallery-concept-v3.png`](design/home-concepts/gallery-concept-v3.png)
+- [`cinema-concept-v3.png`](design/home-concepts/cinema-concept-v3.png)
+- [`launcher-concept-v3.png`](design/home-concepts/launcher-concept-v3.png)
 
 The wheel contains the owner-built plugin DLL, Gallery artwork and Live TV icon. Samsung reference assemblies and debug symbols are excluded. The earlier private DLL-pair and icon-overlay themes are legacy states for guarded recovery; they are not the architecture of this page.
 

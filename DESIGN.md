@@ -91,8 +91,18 @@ Earlier same-boot TV checks belong to the prior two-theme plugin with SHA-256 `6
 
 ## Full-Size Concepts
 
-The source page is [`design/home-concepts/index.html`](design/home-concepts/index.html). Its `?theme=gallery`, `?theme=cinema`, and `?theme=launcher` routes produce these complete 1920×1080 references:
+The source page is [`design/home-concepts/index.html`](design/home-concepts/index.html). It now holds the proposed v3 visual redesign. These compositions are review artifacts and have not been deployed to the TV or folded into the current DLL described above.
 
-- [`gallery-concept-v2.png`](design/home-concepts/gallery-concept-v2.png)
-- [`cinema-concept-v2.png`](design/home-concepts/cinema-concept-v2.png)
-- [`launcher-concept.png`](design/home-concepts/launcher-concept.png)
+The proposal gives each theme a different information architecture:
+
+- **Gallery** keeps the owner artwork dominant and places six apps plus three Continue Watching items in one quiet command deck.
+- **Cinema** uses a vertical five-item resume queue to control a bounded hero stage while ten apps stay visible in a bottom utility shelf.
+- **Launcher** uses a two-by-five app command grid beside five aligned Continue Watching rows, with larger labels and no promotional hero.
+
+All inactive app artwork is shown without focus chrome. One temporary focus treatment belongs to the active remote target. The proposal also replaces the clip-art Live TV treatment with an original, full-tile image generated for this project. Production should prefer Samsung's unfocused native artwork and fall back to focused artwork only when an unfocused resource is unavailable.
+
+The `?theme=gallery`, `?theme=cinema`, and `?theme=launcher` routes produce these complete 1920×1080 references:
+
+- [`gallery-concept-v3.png`](design/home-concepts/gallery-concept-v3.png)
+- [`cinema-concept-v3.png`](design/home-concepts/cinema-concept-v3.png)
+- [`launcher-concept-v3.png`](design/home-concepts/launcher-concept-v3.png)
