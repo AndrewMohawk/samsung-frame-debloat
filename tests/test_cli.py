@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import sqlite3
 import subprocess
 import tempfile
 import unittest
@@ -128,14 +129,104 @@ class ManifestTests(unittest.TestCase):
         self.assertIn("LoadState --value", command)
         self.assertIn("= masked", command)
 
+    def test_package_queries_support_current_and_intended_legacy_schemas(self):
+        schemas = (
+            ("current", "package_app_info", "app_id"),
+            ("legacy", "app_info", "appid"),
+        )
+        for expected_schema, table, id_column in schemas:
+            with self.subTest(schema=expected_schema), tempfile.TemporaryDirectory() as temporary:
+                database = Path(temporary) / "packages.db"
+                with sqlite3.connect(database) as connection:
+                    connection.execute(
+                        f'CREATE TABLE "{table}" ("{id_column}" TEXT, "app_disable" TEXT)'
+                    )
+                    connection.execute(
+                        f'INSERT INTO "{table}" ("{id_column}", "app_disable") VALUES (?, ?)',
+                        ("example.app", "false"),
+                    )
+                command = "\n".join(
+                    [
+                        "set -eu",
+                        *cli._package_schema_lines(str(database)),
+                        "printf 'SCHEMA=%s\\n' \"$pkg_schema\"",
+                        cli._package_query(
+                            'SELECT {id_column}||\'=\'||"app_disable" FROM {table};'
+                        ),
+                    ]
+                )
+                checked = subprocess.run(
+                    ["/bin/sh"], input=command, text=True, capture_output=True, check=False
+                )
+                self.assertEqual(checked.returncode, 0, checked.stderr)
+                self.assertEqual(
+                    checked.stdout, f"SCHEMA={expected_schema}\nexample.app=false\n"
+                )
+
+    def test_package_schema_selection_rejects_missing_malformed_and_ambiguous(self):
+        cases = {
+            "missing": (),
+            "malformed": (("package_app_info", "app_id", False),),
+            "ambiguous": (
+                ("package_app_info", "app_id", True),
+                ("app_info", "appid", True),
+            ),
+        }
+        for name, tables in cases.items():
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as temporary:
+                database = Path(temporary) / "packages.db"
+                with sqlite3.connect(database) as connection:
+                    for table, id_column, complete in tables:
+                        columns = f'"{id_column}" TEXT'
+                        if complete:
+                            columns += ', "app_disable" TEXT'
+                        connection.execute(f'CREATE TABLE "{table}" ({columns})')
+                command = "\n".join(
+                    [
+                        "set -eu",
+                        *cli._package_schema_lines(str(database)),
+                        "printf 'unexpected success\\n'",
+                    ]
+                )
+                checked = subprocess.run(
+                    ["/bin/sh"], input=command, text=True, capture_output=True, check=False
+                )
+                self.assertEqual(checked.returncode, 78)
+                self.assertEqual(checked.stdout, "")
+                self.assertIn("unsupported or ambiguous", checked.stderr)
+
+    def test_all_package_commands_validate_and_use_selected_schema(self):
+        baseline = valid_baseline(self.manifest)
+        commands = (
+            cli.baseline_command(self.manifest),
+            cli.status_command(self.manifest),
+            cli.exact_status_command(self.manifest),
+            cli.baseline_rollback_preflight_command(self.manifest, baseline),
+            cli.baseline_rollback_command(self.manifest, baseline),
+            cli.strict_baseline_postcondition_command(self.manifest, baseline),
+        )
+        for command in commands:
+            with self.subTest(command=command.splitlines()[-1]):
+                self.assertIn("sqlite_master", command)
+                self.assertIn("pragma_table_info", command)
+                self.assertIn("pkg_schema=current", command)
+                self.assertIn("pkg_schema=legacy", command)
+                self.assertIn('FROM "package_app_info"', command)
+                self.assertIn('FROM "app_info"', command)
+                self.assertIn('"app_id"', command)
+                self.assertIn('"appid"', command)
+
     def test_generated_remote_commands_are_posix_shell_syntax(self):
+        baseline = valid_baseline(self.manifest)
         commands = [command for _, command in cli.apply_plan(self.manifest)]
         commands.extend([
             cli.preflight_command(self.manifest["target"]),
             cli.status_command(self.manifest),
             cli.exact_status_command(self.manifest),
             cli.baseline_command(self.manifest),
-            cli.strict_baseline_postcondition_command(self.manifest, valid_baseline(self.manifest)),
+            cli.baseline_rollback_preflight_command(self.manifest, baseline),
+            cli.baseline_rollback_command(self.manifest, baseline),
+            cli.strict_baseline_postcondition_command(self.manifest, baseline),
             cli.bootstrap_stage_absent_command(valid_state(self.manifest, {
                 "model": self.manifest["tested_reference"]["model"],
                 "firmware": self.manifest["tested_reference"]["firmware"],

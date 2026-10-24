@@ -48,6 +48,11 @@ from .transport import TlsRootTransport, TransportError
 
 MANIFEST_PATH = Path(__file__).resolve().parent / "manifest.json"
 MAX_IDENTITY_BYTES = 1024 * 1024
+PACKAGE_DB_PATH = "/opt/dbspace/.pkgmgr_parser.db"
+PACKAGE_DB_SCHEMAS = (
+    ("current", "package_app_info", "app_id"),
+    ("legacy", "app_info", "appid"),
+)
 
 
 class DebloatError(RuntimeError):
@@ -149,15 +154,62 @@ def require_same_device(live: dict[str, Any], recorded: dict[str, Any]) -> None:
             )
 
 
+def _package_schema_lines(database_path: str = PACKAGE_DB_PATH) -> list[str]:
+    """Select exactly one supported package database schema before querying it."""
+    lines = [f"pkg_db={q(database_path)}"]
+    for schema, table, id_column in PACKAGE_DB_SCHEMAS:
+        match_query = (
+            "SELECT CASE WHEN "
+            f"(SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='{table}')=1 "
+            f"AND (SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name='{id_column}')=1 "
+            f"AND (SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name='app_disable')=1 "
+            "THEN 1 ELSE 0 END;"
+        )
+        lines.append(
+            f'pkg_{schema}_match=$(sqlite3 -readonly "$pkg_db" {q(match_query)})'
+        )
+    lines.extend(
+        [
+            'case "$pkg_current_match:$pkg_legacy_match" in',
+            "  1:0) pkg_schema=current ;;",
+            "  0:1) pkg_schema=legacy ;;",
+            "  *) printf '%s\\n' 'unsupported or ambiguous package database schema' >&2; exit 78 ;;",
+            "esac",
+        ]
+    )
+    return lines
+
+
+def _package_query(
+    query_template: str, *, capture: bool = False, separator: str | None = None
+) -> str:
+    """Render a query with identifiers chosen only by _package_schema_lines."""
+    lines = ['case "$pkg_schema" in']
+    options = "-readonly" if separator is None else f"-separator {q(separator)} -readonly"
+    for schema, table, id_column in PACKAGE_DB_SCHEMAS:
+        query = query_template.format(
+            table=f'"{table}"', id_column=f'"{id_column}"'
+        )
+        command = f'sqlite3 {options} "$pkg_db" {q(query)}'
+        if capture:
+            command = f"value=$({command})"
+        lines.append(f"  {schema}) {command} ;;")
+    lines.extend(["  *) exit 78 ;;", "esac"])
+    return "\n".join(lines)
+
+
 def exact_status_command(manifest: dict[str, Any]) -> str:
     """Machine checked postconditions for the supported cleanup manifest."""
-    lines = ["set -eu"]
+    lines = ["set -eu", *_package_schema_lines()]
     for app in manifest["applications"]:
         app_id = app["id"].replace("'", "''")
-        lines.append(
-            "test \"$(sqlite3 -readonly /opt/dbspace/.pkgmgr_parser.db "
-            + q(f"SELECT COUNT(*)||':'||lower(MIN(app_disable))||':'||lower(MAX(app_disable)) FROM app_info WHERE appid='{app_id}';")
-            + ")\" = '1:true:true'"
+        query = (
+            "SELECT COUNT(*)||':'||lower(MIN(\"app_disable\"))||':'||"
+            "lower(MAX(\"app_disable\")) FROM {table} "
+            f"WHERE {{id_column}}='{app_id}';"
+        )
+        lines.extend(
+            [_package_query(query, capture=True), "test \"$value\" = '1:true:true'"]
         )
     for blocker in manifest["condition_blockers"]:
         path = q(blocker["path"])
@@ -179,9 +231,13 @@ def baseline_command(manifest: dict[str, Any]) -> str:
     app_ids = ",".join("'" + app["id"].replace("'", "''") + "'" for app in manifest["applications"])
     lines = [
         "set -eu",
+        *_package_schema_lines(),
         "printf 'BOOT_ID=%s\\n' \"$(cat /proc/sys/kernel/random/boot_id)\"",
-        "sqlite3 -separator '=' -readonly /opt/dbspace/.pkgmgr_parser.db "
-        + q(f"SELECT 'APP:'||appid,app_disable FROM app_info WHERE appid IN ({app_ids}) ORDER BY appid;"),
+        _package_query(
+            "SELECT 'APP:'||{id_column},\"app_disable\" FROM {table} "
+            f"WHERE {{id_column}} IN ({app_ids}) ORDER BY {{id_column}};",
+            separator="=",
+        ),
     ]
     for blocker in manifest["condition_blockers"]:
         path = q(blocker["path"])
@@ -308,17 +364,18 @@ def validate_install_state(
 
 
 def _baseline_validation_lines(manifest: dict[str, Any], baseline: dict[str, Any]) -> list[str]:
-    lines = ["set -eu"]
+    lines = ["set -eu", *_package_schema_lines()]
     for app in manifest["applications"]:
         app_id = app["id"]
         escaped = app_id.replace("'", "''")
         expected = baseline["applications"][app_id]
-        query = q(
-            f"SELECT COUNT(*)||':'||lower(MIN(app_disable))||':'||lower(MAX(app_disable)) "
-            f"FROM app_info WHERE appid='{escaped}';"
+        query = (
+            "SELECT COUNT(*)||':'||lower(MIN(\"app_disable\"))||':'||"
+            "lower(MAX(\"app_disable\")) FROM {table} "
+            f"WHERE {{id_column}}='{escaped}';"
         )
+        lines.append(_package_query(query, capture=True))
         lines.append(
-            f"value=$(sqlite3 -readonly /opt/dbspace/.pkgmgr_parser.db {query}); "
             f"case \"$value\" in '1:true:true'|'1:{expected}:{expected}') ;; *) exit 78;; esac"
         )
     for blocker in manifest["condition_blockers"]:
@@ -352,15 +409,21 @@ def baseline_rollback_preflight_command(manifest: dict[str, Any], baseline: dict
 
 def strict_baseline_postcondition_command(manifest: dict[str, Any], baseline: dict[str, Any]) -> str:
     """Prove rollback is complete without accepting any applied-state alternative."""
-    lines = ["set -eu"]
+    lines = ["set -eu", *_package_schema_lines()]
     for app in manifest["applications"]:
         app_id = app["id"]
         escaped = app_id.replace("'", "''")
         expected = baseline["applications"][app_id]
-        lines.append(
-            "test \"$(sqlite3 -readonly /opt/dbspace/.pkgmgr_parser.db "
-            + q(f"SELECT COUNT(*)||':'||lower(MIN(app_disable))||':'||lower(MAX(app_disable)) FROM app_info WHERE appid='{escaped}';")
-            + f")\" = '1:{expected}:{expected}'"
+        query = (
+            "SELECT COUNT(*)||':'||lower(MIN(\"app_disable\"))||':'||"
+            "lower(MAX(\"app_disable\")) FROM {table} "
+            f"WHERE {{id_column}}='{escaped}';"
+        )
+        lines.extend(
+            [
+                _package_query(query, capture=True),
+                f"test \"$value\" = '1:{expected}:{expected}'",
+            ]
         )
     for blocker in manifest["condition_blockers"]:
         raw = blocker["path"]
@@ -399,10 +462,16 @@ def baseline_rollback_command(manifest: dict[str, Any], baseline: dict[str, Any]
         app_id = app["id"]
         escaped = app_id.replace("'", "''")
         expected = baseline["applications"][app_id]
-        lines.append(
-            "test \"$(sqlite3 -readonly /opt/dbspace/.pkgmgr_parser.db "
-            + q(f"SELECT COUNT(*)||':'||lower(MIN(app_disable))||':'||lower(MAX(app_disable)) FROM app_info WHERE appid='{escaped}';")
-            + f")\" = '1:{expected}:{expected}'"
+        query = (
+            "SELECT COUNT(*)||':'||lower(MIN(\"app_disable\"))||':'||"
+            "lower(MAX(\"app_disable\")) FROM {table} "
+            f"WHERE {{id_column}}='{escaped}';"
+        )
+        lines.extend(
+            [
+                _package_query(query, capture=True),
+                f"test \"$value\" = '1:{expected}:{expected}'",
+            ]
         )
     for blocker in manifest["condition_blockers"]:
         raw = blocker["path"]
@@ -502,9 +571,13 @@ def status_command(manifest: dict[str, Any]) -> str:
     app_ids = ",".join("'" + app["id"].replace("'", "''") + "'" for app in manifest["applications"])
     lines = [
         "set -eu",
+        *_package_schema_lines(),
         "printf '%s\\n' '[applications: 1 means disabled]'",
-        "sqlite3 -separator '=' /opt/dbspace/.pkgmgr_parser.db "
-        + q(f"SELECT appid,app_disable FROM app_info WHERE appid IN ({app_ids}) ORDER BY appid;"),
+        _package_query(
+            "SELECT {id_column},\"app_disable\" FROM {table} "
+            f"WHERE {{id_column}} IN ({app_ids}) ORDER BY {{id_column}};",
+            separator="=",
+        ),
         "printf '%s\\n' '[condition blockers]'",
     ]
     for blocker in manifest["condition_blockers"]:

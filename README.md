@@ -92,7 +92,19 @@ The page is a native NUI plugin with internal assembly name `Frame.PageSurface`.
 
 The wheel contains the owner-built plugin DLL, Gallery artwork and Live TV icon. Samsung reference assemblies and debug symbols are excluded. The earlier private DLL-pair and icon-overlay themes are legacy states for guarded recovery; they are not the architecture of this page.
 
-One comparison sampled combined CSFS and HomeMedia RSS at 129,644 kB with the new page and 147,540 kB after restoring the old overlay, with CPU around 0.40% and 0.48%. Process age and cache state differed. These are individual snapshots, not a benchmark or proof of a general performance gain.
+### Controlled renderer-restart profile
+
+A completed same-boot profile compared Samsung's stock Home surface with the managed surface on the reference TV. The stock condition restored only Samsung's Home surface; every other debloat control stayed active. The fixed schedule ran stock then managed, with one discarded warmup and ten measured cold CSFS restarts per condition.
+
+| Endpoint | Stock median (Tukey IQR; range) | Managed median (Tukey IQR; range) | Stock − managed |
+| --- | ---: | ---: | ---: |
+| Start dispatch → `app_launcher` return | 581 ms (535–599; 393–658) | 599 ms (546–685; 502–800) | −17 ms |
+| Start dispatch → first sole-opaque CSFS observation | 2,857 ms (2,344–2,992; 2,107–3,181) | 3,224 ms (3,156–3,281; 3,098–3,379) | −368 ms |
+| Endpoint CSFS + HomeMedia PSS | 114,028 kB (108,969–115,920; 98,624–120,413) | 114,638 kB (113,738–116,895; 112,092–117,814) | −610 kB |
+
+The managed surface had the higher median for the sole-opaque observation in this block. The launcher-return and PSS distributions overlapped substantially; the sole-opaque IQRs did not, while their full ranges overlapped. This endpoint records the first compositor query which saw freshly launched CSFS as the only opaque top-level window. It does not measure final pixels, complete network content or input readiness.
+
+These descriptive results cover one television, one firmware, one boot and one fixed stock-to-managed order. Condition remains confounded with time, cache state, background work and thermal state. See [the benchmark protocol and interpretation limits](benchmarks/README.md) for the exact reset, identity, restoration and metric definitions. Private raw evidence stays outside Git.
 
 ## Status and rollback
 
